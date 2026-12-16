@@ -1,0 +1,77 @@
+# TKL capabilities provided by Jieli platform.
+
+config ENABLE_UART
+    bool
+    default y
+
+config ENABLE_SPI
+    bool "Compile Jieli TKL SPI adapter"
+    default n
+
+config ENABLE_WIFI
+    bool
+    default y
+
+config ENABLE_BLUETOOTH
+    bool
+    default y
+
+config ENABLE_FLASH
+    bool
+    default y
+
+config ENABLE_EXT_RAM
+    bool
+    default y
+
+config ENABLE_GPIO
+    bool
+    default y
+
+config ENABLE_ADC
+    bool
+    default y
+
+config ENABLE_I2C
+    bool "Compile Jieli TKL I2C adapter"
+    default y
+
+config ENABLE_PWM
+    bool "Compile Jieli TKL PWM adapter"
+    default y
+
+config ENABLE_DVP
+    bool "Compile Jieli TKL DVP camera adapter"
+    default n
+
+config ENABLE_MIPI_DSI
+    bool "Compile Jieli TKL MIPI-DSI display adapter"
+    default y if BOARD_CHOICE_AC792N_DEVELOP_BOARD && ENABLE_DISPLAY
+    default n
+
+config ENABLE_MIPI_CSI
+    bool "Compile Jieli TKL MIPI-CSI camera adapter"
+    default n
+
+config ENABLE_DMA2D
+    bool "Compile Jieli TKL DMA2D hardware acceleration adapter"
+    default y if BOARD_CHOICE_AC792N_DEVELOP_BOARD && ENABLE_DISPLAY
+    default n
+
+config ENABLE_MCU8080
+    bool "Compile Jieli TKL MCU8080 adapter"
+    default y if BOARD_CHOICE_AC79_DEVKITBOARD
+    default n
+
+config ENABLE_PM
+    bool
+    default y
+
+config ENABLE_TIMER
+    bool
+    default y
+
+config ENABLE_AUDIO
+    bool "Compile the TAL audio algorithms (RNN VAD, keyword spotting)"
+    default y if BOARD_CHOICE_AC79_DEVKITBOARD
+    default n

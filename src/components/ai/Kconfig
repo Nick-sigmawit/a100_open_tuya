@@ -1,0 +1,38 @@
+config ENABLE_AI_COMPONENTS
+    bool "enable ai components"
+    default n
+    help
+        Master switch for the tuya.ai component collection (ai_main, ai_agent,
+        ai_audio, ai_ui, ...). Leave off for projects that do not need it so it
+        is not compiled in.
+
+if (ENABLE_AI_COMPONENTS)
+menu "configure ai components"
+    choice
+        prompt "choose ai language"
+        default ENABLE_AI_LANGUAGE_ENGLISH
+
+        config ENABLE_AI_LANGUAGE_CHINESE
+            bool "Chinese"
+
+        config ENABLE_AI_LANGUAGE_ENGLISH
+            bool "English"
+    endchoice
+
+    config ENABLE_AI_ALERT_TONE
+        bool "use language-neutral alert tones instead of speech"
+        default n
+        help
+            Play short language-neutral tones for all local alerts instead of
+            the localized voice pack (Chinese/English speech). While enabled,
+            the localized speech packs are excluded from the build entirely.
+            Set to n to restore the voice prompts.
+
+    rsource "ai_mode/Kconfig"
+    rsource "ai_audio/Kconfig"
+    rsource "ai_mcp/Kconfig"
+    rsource "ai_video/Kconfig"
+    rsource "ai_picture/Kconfig"
+    rsource "ai_ui/Kconfig"
+endmenu
+endif

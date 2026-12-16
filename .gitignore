@@ -1,0 +1,58 @@
+# Python
+__pycache__/
+/.venv/
+/.tools/
+.pytest_cache/
+
+# Editor / IDE
+.vscode/
+.cursor/
+.clangd
+.agents/
+.tags
+
+# CMake / Build
+CMakeCache.txt
+/CMakeFiles/
+compile_commands.json
+.build/
+/build/
+/output/
+
+# Logs
+*monitor.log
+
+# Distribution / Packages
+dist/
+
+# Project specific
+.env.json
+.target_logging
+.mirror
+.cache/
+*.using_config
+tuyadb/
+/platform/*/
+/arduino-tuyaopen/
+/tools/tyutool/
+/.set_example
+/tmp/
+/cache/
+/dist
+*monitor.log
+/.omc
+
+# Docs
+/docs/superpowers/
+
+# Vendor reference material kept locally for lookup - schematics, user guides and the
+# full demo suite. Useful when a board question needs an authoritative answer, but far
+# too large to carry in the repo.
+boards/GD32/*/GD32VW55x_Demo_Suites_*/
+
+# Agent tooling and project-local skills (installed from the IDE manifests)
+.agents/
+/.agents/skills/
+.claude/
+
+/tests/

@@ -1,0 +1,6 @@
+# Ktuyaconf
+menu "configure tuyaopen"
+    rsource "system/Kconfig"
+    rsource "components/Kconfig"
+    rsource "third_party/Kconfig"
+endmenu
