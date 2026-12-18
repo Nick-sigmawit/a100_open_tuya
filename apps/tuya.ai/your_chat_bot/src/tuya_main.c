@@ -44,6 +44,10 @@
 #include "board_com_api.h"
 
 #include "app_chat_bot.h"
+#include "app_dp.h"
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+#include "a100_keys.h"
+#endif
 #include "reset_netcfg.h"
 #if defined(ENABLE_COMP_AI_DISPLAY) && (ENABLE_COMP_AI_DISPLAY == 1)
 #include "ai_ui_manage.h"
@@ -66,8 +70,6 @@ tuya_iot_license_t license;
 #ifndef PROJECT_VERSION
 #define PROJECT_VERSION "1.0.0"
 #endif
-
-#define DPID_VOLUME 3
 
 /**
  * @brief user defined log output api, in this demo, it will use uart0 as log-tx
@@ -110,49 +112,6 @@ void user_upgrade_notify_on(tuya_iot_client_t *client, cJSON *upgrade)
     PR_INFO("HMAC: %s", cJSON_IsString(hmac_item) ? hmac_item->valuestring : "N/A");
     PR_INFO("URL: %s", cJSON_IsString(url_item) ? url_item->valuestring : "N/A");
     PR_INFO("HTTPS URL: %s", cJSON_IsString(https_item) ? https_item->valuestring : "N/A");
-}
-
-OPERATE_RET audio_dp_obj_proc(dp_obj_recv_t *dpobj)
-{
-    uint32_t index = 0;
-    for (index = 0; index < dpobj->dpscnt; index++) {
-        dp_obj_t *dp = dpobj->dps + index;
-        PR_DEBUG("idx:%d dpid:%d type:%d ts:%u", index, dp->id, dp->type, dp->time_stamp);
-
-        switch (dp->id) {
-        case DPID_VOLUME: {
-            uint8_t volume = dp->value.dp_value;
-            PR_DEBUG("volume:%d", volume);
-            ai_chat_set_volume(volume);
-#if defined(ENABLE_CHAT_DISPLAY) && (ENABLE_CHAT_DISPLAY == 1)
-            char volume_str[20] = {0};
-            snprintf(volume_str, sizeof(volume_str), "%s%d", VOLUME, volume);
-            ai_ui_disp_msg(AI_UI_DISP_NOTIFICATION, (uint8_t *)volume_str, strlen(volume_str));
-#endif
-            break;
-        }
-        default:
-            break;
-        }
-    }
-
-    return OPRT_OK;
-}
-
-OPERATE_RET ai_audio_volume_upload(void)
-{
-    tuya_iot_client_t *client = tuya_iot_client_get();
-    dp_obj_t           dp_obj = {0};
-
-    uint8_t volume = ai_chat_get_volume();
-
-    dp_obj.id             = DPID_VOLUME;
-    dp_obj.type           = PROP_VALUE;
-    dp_obj.value.dp_value = volume;
-
-    PR_DEBUG("DP upload volume:%d", volume);
-
-    return tuya_iot_dp_obj_report(client, client->activate.devid, &dp_obj, 1, 0);
 }
 
 /**
@@ -204,22 +163,16 @@ void user_event_handler_on(tuya_iot_client_t *client, tuya_event_msg_t *event)
         ai_ui_disp_msg(AI_UI_DISP_NETCFG_COMPLETE, NULL, 0);
 #endif
 
-        static uint8_t first = 1;
-        if (first) {
-            first = 0;
-
-#if defined(ENABLE_CHAT_DISPLAY) && (ENABLE_CHAT_DISPLAY == 1)
-            UI_WIFI_STATUS_E wifi_status = UI_WIFI_STATUS_GOOD;
-            ai_ui_disp_msg(AI_UI_DISP_NETWORK, (uint8_t *)&wifi_status, sizeof(UI_WIFI_STATUS_E));
-#endif
-            ai_audio_volume_upload();
-        }
+        app_dp_connected(client);
         app_chat_bot_set_online(TRUE); // cloud online -> AP associated, allow ULP descent
         break;
 
     /* MQTT with tuya cloud is disconnected, device offline */
     case TUYA_EVENT_MQTT_DISCONNECT:
         PR_INFO("Device MQTT DisConnected!");
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+        a100_exit_chat();
+#endif
         app_chat_bot_set_online(FALSE); // offline -> pin ACTIVE
         break;
 
@@ -248,42 +201,22 @@ void user_event_handler_on(tuya_iot_client_t *client, tuya_event_msg_t *event)
     case TUYA_EVENT_RESET_COMPLETE: {
         PR_INFO("Device Reset Complete!");
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+        // The SDK has completed unbinding. Clear saved station credentials before reboot.
+        netmgr_conn_set(NETCONN_WIFI, NETCONN_CMD_RESET, NULL);
+#endif
         // Restart the device
         tal_system_reset();
     } break;
 
     /* RECV OBJ DP */
     case TUYA_EVENT_DP_RECEIVE_OBJ: {
-        dp_obj_recv_t *dpobj = event->value.dpobj;
-        PR_DEBUG("SOC Rev DP Cmd t1:%d t2:%d CNT:%u", dpobj->cmd_tp, dpobj->dtt_tp, dpobj->dpscnt);
-        if (dpobj->devid != NULL) {
-            PR_DEBUG("devid.%s", dpobj->devid);
-        }
-
-        audio_dp_obj_proc(dpobj);
-
-        tuya_iot_dp_obj_report(client, dpobj->devid, dpobj->dps, dpobj->dpscnt, 0);
-
+        app_dp_receive(event->value.dpobj);
     } break;
 
-    /* RECV RAW DP */
-    case TUYA_EVENT_DP_RECEIVE_RAW: {
-        dp_raw_recv_t *dpraw = event->value.dpraw;
-        PR_DEBUG("SOC Rev DP Cmd t1:%d t2:%d", dpraw->cmd_tp, dpraw->dtt_tp);
-        if (dpraw->devid != NULL) {
-            PR_DEBUG("devid.%s", dpraw->devid);
-        }
-
-        uint32_t  index = 0;
-        dp_raw_t *dp    = &dpraw->dp;
-        PR_DEBUG("dpid:%d type:RAW len:%d data:", dp->id, dp->len);
-        for (index = 0; index < dp->len; index++) {
-            PR_DEBUG_RAW("%02x", dp->data[index]);
-        }
-
-        tuya_iot_dp_raw_report(client, dpraw->devid, &dpraw->dp, 3);
-
-    } break;
+    case TUYA_EVENT_DP_RECEIVE_RAW:
+        // No raw DP is defined for this product.
+        break;
 
     default:
         break;
@@ -328,6 +261,7 @@ void user_main(void)
     PR_NOTICE("Application information:");
     PR_NOTICE("Project name:        %s", PROJECT_NAME);
     PR_NOTICE("App version:         %s", PROJECT_VERSION);
+    PR_NOTICE("Product ID:          %s", TUYA_PRODUCT_ID);
     PR_NOTICE("Compile time:        %s", __DATE__);
     PR_NOTICE("TuyaOpen version:    %s", OPEN_VERSION);
     PR_NOTICE("TuyaOpen commit-id:  %s", OPEN_COMMIT);
@@ -348,7 +282,9 @@ void user_main(void)
     /* Register before the cloud connection so OTA commands reach the platform. */
     tal_ota_register_cbs(&s_ota_cbs);
 
-    reset_netconfig_start();
+#if !BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    reset_netconfig_start(); // A100 deep sleep uses reboot, never count it towards unbinding.
+#endif
 
     if (OPRT_OK != tuya_authorize_read(&license)) {
         license.uuid    = TUYA_OPENSDK_UUID;
@@ -396,6 +332,11 @@ void user_main(void)
         PR_ERR("board_register_hardware failed");
     }
 
+    if (app_dp_init() != OPRT_OK) {
+        PR_ERR("DP initialization failed");
+        return;
+    }
+
     ret = app_chat_bot_init();
     if (ret != OPRT_OK) {
         PR_ERR("app_chat_bot_init failed");
@@ -417,7 +358,9 @@ void user_main(void)
     tkl_wifi_set_lp_mode(0, 0);
 #endif
 
-    reset_netconfig_check();
+#if !BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    reset_netconfig_check(); // A100 deep sleep uses reboot, never count it towards unbinding.
+#endif
 
     for (;;) {
         /* Loop to receive packets, and handles client keepalive */

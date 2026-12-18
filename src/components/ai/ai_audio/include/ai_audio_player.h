@@ -203,6 +203,12 @@ uint8_t ai_audio_player_is_playing(void);
 @return OPERATE_RET Operation result
 */
 OPERATE_RET ai_audio_player_alert(AI_AUDIO_ALERT_TYPE_E type);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+void a100_volume_changed(void);
+void a100_volume_chat_set(bool active);
+bool a100_volume_in_chat(void);
+void a100_volume_sound_poll(void);
+#endif
 
 /**
 @brief Set audio player volume

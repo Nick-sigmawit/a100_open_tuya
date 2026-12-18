@@ -23,6 +23,9 @@ extern "C" {
 #endif
 
 /* A100 battery wiring: 3M/1M divider; CHRG/STDBY active low. */
+#if ENABLE_POWER
+OPERATE_RET a100_register_power(void);
+#endif
 #define BOARD_BATTERY_ADC_PIN TUYA_GPIO_NUM_12
 #define BOARD_BATTERY_ADC_CHANNEL 14
 #define BOARD_BATTERY_ENABLE_PIN TUYA_GPIO_NUM_14

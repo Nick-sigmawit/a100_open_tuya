@@ -112,9 +112,16 @@ static OPERATE_RET __take_photo(const MCP_PROPERTY_LIST_T *properties, MCP_RETUR
 #endif
 
 #if defined(ENABLE_COMP_AI_AUDIO) && (ENABLE_COMP_AI_AUDIO == 1)
+static OPERATE_RET (*s_volume_setter)(int) = ai_audio_player_set_vol;
+
+void ai_mcp_register_volume_setter(OPERATE_RET (*setter)(int))
+{
+    s_volume_setter = setter ? setter : ai_audio_player_set_vol;
+}
+
 static OPERATE_RET __set_volume(const MCP_PROPERTY_LIST_T *properties, MCP_RETURN_VALUE_T *ret_val, void *user_data)
 {
-    uint32_t volume = 50; // default volume
+    int volume = -1;
 
     PR_DEBUG("__set_volume enter");
 
@@ -127,12 +134,8 @@ static OPERATE_RET __set_volume(const MCP_PROPERTY_LIST_T *properties, MCP_RETUR
         }
     }
 
-    // FIXME: Implement actual volume setting logic here
-    ai_audio_player_set_vol(volume);
-    PR_DEBUG("set volume to %d", volume);
-
-    // Set return value
-    ai_mcp_return_value_set_bool(ret_val, TRUE);
+    bool valid = volume >= 0 && volume <= 100;
+    ai_mcp_return_value_set_bool(ret_val, valid && s_volume_setter(volume) == OPRT_OK);
 
     PR_DEBUG("__set_volume exit");
 

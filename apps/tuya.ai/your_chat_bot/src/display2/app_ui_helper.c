@@ -16,6 +16,7 @@
 
 #ifndef LVGL_PC_SIMULATOR
 #include "ai_chat_main.h"
+#include "app_dp.h"
 #include "tuya_iot.h"
 #include "tuya_lvgl.h"
 #include "screens/ui_setting.h"
@@ -35,11 +36,9 @@ static TIMER_ID s_date_timer_id   = NULL;
 static void __app_ui_set_volume_value_tm_cb(TIMER_ID timer_id, void *arg)
 {
     uint8_t value = *(uint8_t *)arg;
-    ai_audio_player_set_vol(value);
-
-    // Update DP
-    extern OPERATE_RET ai_audio_volume_upload(void);
-    ai_audio_volume_upload();
+    if (app_dp_set_volume(value) != OPRT_OK) {
+        return;
+    }
 
     char volume_msg[36] = {0};
     snprintf(volume_msg, sizeof(volume_msg), "%s %d (UI)", SYSTEM_MSG_VOLUME, value);

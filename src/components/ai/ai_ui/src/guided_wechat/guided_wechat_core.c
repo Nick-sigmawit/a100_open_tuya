@@ -16,6 +16,7 @@
 #include "guided_wechat_core.h"
 #include "guided_wechat_common.h"
 #include "guided_wechat_state.h"
+#include "a100_ui.h"
 #include "ai_ui_locale.h"
 
 LV_FONT_DECLARE(font_puhui_14_1);
@@ -125,6 +126,10 @@ static void __ui_set_status(char *status)
 
 static void __ui_set_notification(char *notification)
 {
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    a100_ui_notify(notification);
+    return;
+#endif
     if (sg_main.notification_label == NULL) {
         return;
     }
@@ -179,6 +184,9 @@ static void __ui_other_msg(uint32_t type, uint8_t *data, int len)
     (void)data;
     (void)len;
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    a100_ui_message(type, data, len);
+#endif
     switch ((AI_UI_DISP_TYPE_E)type) {
     case AI_UI_DISP_NETCFG_BEGIN:
         guided_wechat_pairing_begin();

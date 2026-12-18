@@ -37,6 +37,11 @@ extern "C" {
 */
 OPERATE_RET ai_mcp_init(void);
 
+#if defined(ENABLE_COMP_AI_AUDIO) && (ENABLE_COMP_AI_AUDIO == 1)
+/* Optional application volume policy. Register before ai_mcp_init(). */
+void ai_mcp_register_volume_setter(OPERATE_RET (*setter)(int));
+#endif
+
 /**
 @brief Deinitialize MCP module
 @return OPERATE_RET Operation result

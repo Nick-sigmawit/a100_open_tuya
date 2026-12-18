@@ -74,6 +74,7 @@ typedef struct {
     AI_CHAT_MODE_E        default_mode;
     int                   default_vol;
     AI_USER_EVENT_NOTIFY  evt_cb;
+    bool                  app_handles_keys; // Skip the default mode-switching button.
 }AI_CHAT_MODE_CFG_T;
 
 
@@ -93,12 +94,18 @@ OPERATE_RET ai_chat_init(AI_CHAT_MODE_CFG_T *cfg);
 @return OPERATE_RET Operation result
 */
 OPERATE_RET ai_chat_set_volume(int volume);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+OPERATE_RET a100_save_current_volume(void);
+#endif
 
 /**
 @brief Get chat volume
 @return int Volume value (0-100)
 */
 int ai_chat_get_volume(void);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855 && ENABLE_COMP_AI_MODE_WAKEUP && ENABLE_COMP_AI_MODE_FREE
+OPERATE_RET ai_chat_select_mode(AI_CHAT_MODE_E mode);
+#endif
 
 #ifdef __cplusplus
 }

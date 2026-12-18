@@ -21,6 +21,49 @@
 #include "ai_user_event.h"
 #include "ai_agent.h"
 #include "ai_audio_player.h"
+
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+static unsigned volume_pending;
+static uint32_t volume_changed_at;
+
+bool a100_volume_in_chat(void)
+{
+    return a100_player_in_chat();
+}
+
+void a100_volume_chat_set(bool active)
+{
+    // Flush any debounce request on both boundaries, including timeout exits.
+    __atomic_store_n(&volume_pending, 0, __ATOMIC_RELEASE);
+    a100_player_chat_active(active);
+}
+
+void a100_volume_changed(void)
+{
+    if (a100_volume_in_chat()) {
+        return;
+    }
+    __atomic_store_n(&volume_changed_at, (uint32_t)tal_system_get_millisecond(), __ATOMIC_RELEASE);
+    __atomic_store_n(&volume_pending, 1, __ATOMIC_RELEASE);
+}
+
+// The tone and speech share a player. Coalesce rapid changes without cutting off speech.
+void a100_volume_sound_poll(void)
+{
+    if (!__atomic_load_n(&volume_pending, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    uint32_t changed = __atomic_load_n(&volume_changed_at, __ATOMIC_ACQUIRE);
+    if ((uint32_t)tal_system_get_millisecond() - changed < 160 || ai_audio_player_is_playing()) {
+        return;
+    }
+    if (__atomic_exchange_n(&volume_pending, 0, __ATOMIC_ACQ_REL)) {
+        if (a100_queue_volume_ding() != OPRT_OK) {
+            PR_WARN("A100 volume cue queue busy");
+        }
+    }
+}
+#endif
 /***********************************************************
 ************************macro define************************
 ***********************************************************/
@@ -473,6 +516,13 @@ OPERATE_RET ai_audio_player_stop(AI_AUDIO_PLAYER_TYPE_E type)
 */
 OPERATE_RET ai_audio_player_alert(AI_AUDIO_ALERT_TYPE_E type)
 {
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    // A100 uses product sounds only. Network and wake events have visual feedback.
+    if (type == AI_AUDIO_ALERT_POWER_ON) {
+        return ai_audio_play_data(AI_AUDIO_CODEC_MP3, (uint8_t *)media_src_dingdong, sizeof(media_src_dingdong));
+    }
+    return OPRT_OK;
+#else
     OPERATE_RET rt = OPRT_OK;
 
     PR_NOTICE("audio player -> play alert type=%d", type);
@@ -494,6 +544,7 @@ OPERATE_RET ai_audio_player_alert(AI_AUDIO_ALERT_TYPE_E type)
 #endif
 
     return rt;
+#endif
 }
 
 /**

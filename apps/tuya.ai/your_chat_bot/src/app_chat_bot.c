@@ -12,6 +12,9 @@
 #include "ai_chat_main.h"
 #include "app_chat_bot.h"
 #include "app_lowpower.h"
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+#include "a100_keys.h"
+#endif
 
 #if defined(ENABLE_WIFI) && (ENABLE_WIFI == 1)
 #include "tkl_wifi.h"
@@ -141,12 +144,21 @@ OPERATE_RET app_chat_bot_init(void)
     OPERATE_RET rt = OPRT_OK;
 
     AI_CHAT_MODE_CFG_T ai_chat_cfg = {
-        .default_mode = AI_CHAT_MODE_HOLD, // push-to-talk; idle low-power gates on this mode
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+        .default_mode = AI_CHAT_MODE_WAKEUP,
+        .app_handles_keys = true,
+#else
+        .default_mode = AI_CHAT_MODE_HOLD,
+#endif
         .default_vol  = 70,
         .evt_cb       = __ai_chat_handle_event,
     };
     TUYA_CALL_ERR_RETURN(ai_chat_init(&ai_chat_cfg));
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    TUYA_CALL_ERR_RETURN(a100_keys_init());
+    TUYA_CALL_ERR_LOG(ai_audio_player_alert(AI_AUDIO_ALERT_POWER_ON));
+#endif
     app_lowpower_init();
 
 #if defined(ENABLE_COMP_AI_DISPLAY) && (ENABLE_COMP_AI_DISPLAY == 1)

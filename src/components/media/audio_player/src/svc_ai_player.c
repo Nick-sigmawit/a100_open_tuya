@@ -34,7 +34,10 @@ static char *s_player_cmd_str[PLAYER_CMD_MAX] = {
     "PAUSE",
     "RESUME",
     "EXIT",
-    "DEINIT"
+    "DEINIT",
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    "VOLUME_DING",
+#endif
 };
 
 static char *s_player_mode_str[AI_PLAYER_MODE_MAX] = {
@@ -62,6 +65,33 @@ typedef struct {
 } AI_PLAYER_CTX_T;
 
 static AI_PLAYER_CTX_T s_ai_player_ctx = {0};
+
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+// Player-thread only. Report once per spoken reply, never log per frame.
+static struct {
+    AI_PLAYER_T *source;
+    uint32_t writes, empty_reads, decode_ms, write_ms, gap_ms, excess_ms, last_ms, last_bytes, errors;
+} speech_stats;
+
+static void speech_write_stats(uint32_t start, uint32_t bytes, OPERATE_RET rc)
+{
+    uint32_t elapsed = (uint32_t)tal_system_get_millisecond() - start;
+    if (elapsed > speech_stats.write_ms) speech_stats.write_ms = elapsed;
+    if (speech_stats.writes) {
+        uint32_t gap = start - speech_stats.last_ms;
+        // JD9855 output is 16 kHz mono S16, 32 bytes per millisecond.
+        uint32_t duration = speech_stats.last_bytes / 32u;
+        if (gap > speech_stats.gap_ms) speech_stats.gap_ms = gap;
+        if (gap > duration && gap - duration > speech_stats.excess_ms) {
+            speech_stats.excess_ms = gap - duration;
+        }
+    }
+    speech_stats.last_ms = start;
+    speech_stats.last_bytes = bytes;
+    speech_stats.writes++;
+    if (rc != OPRT_OK) speech_stats.errors++;
+}
+#endif
 
 static void __switch_player_mode(void)
 {
@@ -107,6 +137,12 @@ static OPERATE_RET __cmd_player_start(AI_PLAYER_T *player, AI_PLAYER_MSG_T *msg)
     TUYA_CALL_ERR_RETURN(ai_player_datasink_start(player->sink, msg->param.cmd_start.src, msg->param.cmd_start.value));
     TUYA_CALL_ERR_RETURN(ai_player_decoder_start(player->decoder, msg->param.cmd_start.codec));
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    if (player->mode == AI_PLAYER_MODE_FOREGROUND && a100_player_in_chat()) {
+        memset(&speech_stats, 0, sizeof(speech_stats));
+        speech_stats.source = player;
+    }
+#endif
     player->state = AI_PLAYER_PLAYING;
     player->offset = 0;
     player->has_pending_output = FALSE;
@@ -132,6 +168,14 @@ static OPERATE_RET __cmd_player_stop(AI_PLAYER_T *player)
 {
     PR_DEBUG("stop player %s", s_player_mode_str[player->mode]);
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    if (speech_stats.source == player) {
+        PR_NOTICE("A100 speech writes=%u empty=%u decodeMaxMs=%u writeMaxMs=%u gapMaxMs=%u excessMaxMs=%u errors=%u",
+                  speech_stats.writes, speech_stats.empty_reads, speech_stats.decode_ms, speech_stats.write_ms,
+                  speech_stats.gap_ms, speech_stats.excess_ms, speech_stats.errors);
+        speech_stats.source = NULL;
+    }
+#endif
     ai_player_datasink_stop(player->sink);
     ai_player_decoder_stop(player->decoder);
     player->state = AI_PLAYER_STOPPED;
@@ -240,6 +284,9 @@ static OPERATE_RET __handle_player_streaming_source(AI_PLAYER_T *player)
     }
 
     if(0 == player->offset && !player->has_pending_output) {
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+        if (!is_eof && speech_stats.source == player && speech_stats.writes) speech_stats.empty_reads++;
+#endif
         if(is_eof) {
             PR_NOTICE("ai player %s eof", s_player_mode_str[player->mode]);
 
@@ -260,8 +307,17 @@ static OPERATE_RET __handle_player_streaming_source(AI_PLAYER_T *player)
     // 2. Decode data
     DECODER_OUTPUT_T output = {0};
     memset(&output, 0, SIZEOF(DECODER_OUTPUT_T));
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    uint32_t decode_start = (uint32_t)tal_system_get_millisecond();
+#endif
     rt = ai_player_decoder_process(player->decoder, player->framebuf, player->offset, player->decode_buf, AI_PLAYER_DECODEBUF_SIZE, &output);
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    if (speech_stats.source == player) {
+        uint32_t elapsed = (uint32_t)tal_system_get_millisecond() - decode_start;
+        if (elapsed > speech_stats.decode_ms) speech_stats.decode_ms = elapsed;
+    }
+#endif
     // Update player's pending output flag based on decoder return value
     player->has_pending_output = (rt == OPRT_BUFFER_NOT_ENOUGH);
 
@@ -464,12 +520,65 @@ static OPERATE_RET __handle_player_streaming(void)
     // No mixing
     rt = __handle_player_streaming_source(active_player);
     if((OPRT_OK == rt) && active_player->decode_size && s_ai_player_ctx.consumer.write) {
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+        uint32_t start = (uint32_t)tal_system_get_millisecond();
+        OPERATE_RET result = s_ai_player_ctx.consumer.write(s_ai_player_ctx.consumer_handle, active_player->decode_buf,
+                                                           active_player->decode_size);
+        if (speech_stats.source == active_player) speech_write_stats(start, active_player->decode_size, result);
+#else
         s_ai_player_ctx.consumer.write(s_ai_player_ctx.consumer_handle, active_player->decode_buf, active_player->decode_size);
+#endif
     }
     active_player->decode_size = 0;
 
     return rt;
 }
+
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+// Keep a single speaker writer. A cue never takes ownership of the TTS player.
+static const int16_t ding_pcm[] = {
+#include "a100_ding_pcm.inc"
+};
+static unsigned ding_pos;
+static bool ding_active;
+static unsigned chat_active;
+
+void a100_player_chat_active(bool active)
+{
+    __atomic_store_n(&chat_active, active, __ATOMIC_RELEASE);
+}
+
+bool a100_player_in_chat(void)
+{
+    return __atomic_load_n(&chat_active, __ATOMIC_ACQUIRE) != 0;
+}
+
+OPERATE_RET a100_queue_volume_ding(void)
+{
+    AI_PLAYER_MSG_T msg = {.mode = AI_PLAYER_MODE_FOREGROUND, .cmd = PLAYER_CMD_VOLUME_DING};
+    if (!s_ai_player_ctx.queue) {
+        return OPRT_COM_ERROR;
+    }
+    return tal_queue_post(s_ai_player_ctx.queue, &msg, 0);
+}
+
+static void ding_frame(void)
+{
+    const unsigned samples = 320; // 20 ms, 16 kHz mono
+    if (a100_player_in_chat() || !s_ai_player_ctx.consumer.write || s_ai_player_ctx.is_playing || s_ai_player_ctx.mute ||
+        ding_pos + samples > sizeof(ding_pcm) / sizeof(ding_pcm[0])) {
+        ding_active = false;
+        return;
+    }
+    OPERATE_RET result = s_ai_player_ctx.consumer.write(s_ai_player_ctx.consumer_handle,
+                                                       ding_pcm + ding_pos, samples * sizeof(int16_t));
+    ding_pos += samples;
+    ding_active = result == OPRT_OK && ding_pos < sizeof(ding_pcm) / sizeof(ding_pcm[0]);
+    if (!ding_active) {
+        PR_DEBUG("A100 PCM cue end rc=%d samples=%u", result, ding_pos);
+    }
+}
+#endif
 
 static void __ai_player_thread_cb(void* args)
 {
@@ -478,7 +587,19 @@ static void __ai_player_thread_cb(void* args)
     s_ai_player_ctx.msg_timeout = PLAYER_IDLE_TIMEOUT_MS;
 
     while(tal_thread_get_state(s_ai_player_ctx.thread) == THREAD_STATE_RUNNING) {
-        if (tal_queue_fetch(s_ai_player_ctx.queue, &msg, s_ai_player_ctx.msg_timeout) != OPRT_OK) {
+        uint32_t wait_ms = s_ai_player_ctx.msg_timeout;
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+        if (ding_active) {
+            wait_ms = 20;
+        }
+#endif
+        if (tal_queue_fetch(s_ai_player_ctx.queue, &msg, wait_ms) != OPRT_OK) {
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+            if (ding_active) {
+                ding_frame();
+                continue;
+            }
+#endif
             if(s_ai_player_ctx.is_playing) {
                 rt = __handle_player_streaming();
                 if(OPRT_OK != rt) {
@@ -489,6 +610,17 @@ static void __ai_player_thread_cb(void* args)
             continue;
         }
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+        if (msg.cmd == PLAYER_CMD_VOLUME_DING) {
+            if (!a100_player_in_chat() && !ding_active && !s_ai_player_ctx.is_playing && !s_ai_player_ctx.mute) {
+                PR_DEBUG("A100 PCM cue start");
+                ding_pos = 0;
+                ding_frame();
+            }
+            continue;
+        }
+        ding_active = false; // speech, music and stop commands preempt the cue
+#endif
         PR_DEBUG("ai player %s cmd %s", s_player_mode_str[msg.mode], s_player_cmd_str[msg.cmd]);
 
         AI_PLAYER_T *player = s_ai_player_ctx.player[msg.mode];
@@ -560,11 +692,21 @@ OPERATE_RET tuya_ai_player_service_init(AI_PLAYER_CFG_T *cfg)
 {
     OPERATE_RET rt = OPRT_OK;
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    ding_active = false;
+    TUYA_CALL_ERR_RETURN(tal_queue_create_init(&s_ai_player_ctx.queue, SIZEOF(AI_PLAYER_MSG_T), 3));
+#else
     TUYA_CALL_ERR_RETURN(tal_queue_create_init(&s_ai_player_ctx.queue, SIZEOF(AI_PLAYER_MSG_T), 2));
+#endif
 
     THREAD_CFG_T thread_cfg = {0};
     thread_cfg.stackDepth = AI_PLAYER_STACK_SIZE;
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    // Give the speaker writer precedence over wake-word inference (priority 4).
+    thread_cfg.priority   = THREAD_PRIO_0;
+#else
     thread_cfg.priority   = THREAD_PRIO_1;
+#endif
     thread_cfg.thrdname   = "ai_player";
     TUYA_CALL_ERR_RETURN(tal_thread_create_and_start(&s_ai_player_ctx.thread, NULL, NULL, __ai_player_thread_cb, NULL, &thread_cfg));
 

@@ -138,6 +138,7 @@ static OPERATE_RET __ai_asr_process(cJSON *root, BOOL_T eof)
  */
 static OPERATE_RET __ai_nlg_process(cJSON *root, bool eof)
 {
+#if !BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
     char *json_str = cJSON_PrintUnformatted(root);
     PR_NOTICE("json-str %s", json_str);
     cJSON_free(json_str);
@@ -179,6 +180,7 @@ static OPERATE_RET __ai_nlg_process(cJSON *root, bool eof)
         }
     }
 
+#endif
     AI_AGENT_EMO_T emo;
     cJSON *tags_array = cJSON_GetObjectItem(root, "tags");
     if (tags_array && cJSON_IsArray(tags_array) && cJSON_GetArraySize(tags_array) > 0) {

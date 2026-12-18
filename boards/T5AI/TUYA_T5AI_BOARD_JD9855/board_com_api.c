@@ -169,6 +169,9 @@ OPERATE_RET board_register_hardware(void)
     TUYA_CALL_ERR_LOG(__board_register_button());
 
     TUYA_CALL_ERR_LOG(__board_register_display());
+#if ENABLE_POWER
+    TUYA_CALL_ERR_LOG(a100_register_power());
+#endif
 
     return rt;
 }

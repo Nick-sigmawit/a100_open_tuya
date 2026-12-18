@@ -231,6 +231,7 @@ static OPERATE_RET __ai_mode_oneshot_handle_event(AI_NOTIFY_EVENT_T *event)
         }
         break;
         case AI_USER_EVT_EXIT: {
+            sg_is_wakeup = false;
             MODE_STATE_CHANGE(sg_mode_set_state, AI_MODE_STATE_IDLE);
         }
         break;

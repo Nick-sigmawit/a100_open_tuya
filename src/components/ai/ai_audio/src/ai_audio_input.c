@@ -80,9 +80,12 @@ static OPERATE_RET __audio_slice_check_and_send(bool *more_data)
             }
             uint32_t read_len = tuya_ring_buff_read(sg_recorder->ringbuf, cache_data, sg_recorder->slice_size);
         
+            // The private slice no longer needs the ring lock during a network send.
+            tal_mutex_unlock(sg_recorder->mutex);
             sg_recorder->output_cb(cache_data, read_len);
             Free(cache_data);
             *more_data = TRUE;
+            return OPRT_OK;
         }
         tal_mutex_unlock(sg_recorder->mutex);
     }
@@ -100,6 +103,14 @@ static OPERATE_RET __audio_slice_check_and_send(bool *more_data)
 */
 static void __audio_frame_put(TDL_AUDIO_FRAME_FORMAT_E type, TDL_AUDIO_STATUS_E status, uint8_t *data, uint32_t data_len)
 {
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    // IPC can deliver a frame while the local core has masked interrupts.
+    // Drop that frame before taking a mutex or dispatching user callbacks.
+    extern bool platform_local_irq_disabled(void);
+    if (platform_local_irq_disabled()) {
+        return;
+    }
+#endif
     /* Microphone disabled? */
     if (sg_recorder == NULL || !sg_recorder->enable)
         return;
@@ -177,6 +188,11 @@ static void __record_task(void *arg)
                 sg_recorder->vad_flag = stat;
                 __update_vad_flag(sg_recorder->vad_flag);
             }
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+            if (!more_data) {
+                tal_system_sleep(5);
+            }
+#endif
         }
 #endif
     }
@@ -420,7 +436,9 @@ OPERATE_RET ai_audio_input_reset(void)
     tal_mutex_lock(sg_recorder->mutex);
     tuya_ring_buff_reset(sg_recorder->ringbuf);
     tal_mutex_unlock(sg_recorder->mutex);
-    //sg_recorder->vad_flag = AI_AUDIO_VAD_STOP;
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    sg_recorder->vad_flag = AI_AUDIO_VAD_STOP;
+#endif
 
 #if defined(ENABLE_COMP_AI_AUDIO_VAD) && (ENABLE_COMP_AI_AUDIO_VAD == 1)
     if (AI_AUDIO_VAD_AUTO == sg_recorder->vad_mode) {

@@ -9,6 +9,12 @@
 
 #if defined(ENABLE_COMP_AI_DISPLAY) && (ENABLE_COMP_AI_DISPLAY == 1)
 #include "ai_ui_manage.h"
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+#include "app_dp.h"
+#include "a100_keys.h"
+#include "a100_ui.h"
+#include "ai_chat_main.h"
+#endif
 
 #if defined(ENABLE_COMP_AI_PICTURE) && (ENABLE_COMP_AI_PICTURE == 1)
 #include "image_album.h"
@@ -61,6 +67,53 @@ static void __display_camera_yuv_fram(TDL_CAMERA_FRAME_T *frame)
 static void __app_ui_action_handle(AI_UI_ACTION_E action, uint8_t *data, uint32_t len)
 {
     switch (action) {
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    case AI_UI_ACT_A100_SLEEP:
+        a100_finish_shutdown();
+        break;
+    case AI_UI_ACT_A100_UNBIND:
+        a100_clear_pairing();
+        break;
+    case AI_UI_ACT_EXIT_CHAT:
+        a100_exit_chat();
+        break;
+    case AI_UI_ACT_SAVE_DISPLAY:
+        if (data && len == sizeof(a100_display_prefs_t) && tal_kv_set(A100_DISPLAY_KEY, data, len) != OPRT_OK) {
+            PR_WARN("A100 display preferences save failed");
+        }
+        break;
+#if ENABLE_COMP_AI_MODE_WAKEUP && ENABLE_COMP_AI_MODE_FREE
+    case AI_UI_ACT_VOICE_MODE: {
+        OPERATE_RET rc = OPRT_OK;
+        if (data && len == 1 && data[0] <= 1) {
+            rc = ai_chat_select_mode(data[0] ? AI_CHAT_MODE_WAKEUP : AI_CHAT_MODE_FREE);
+        }
+        AI_CHAT_MODE_E mode;
+        if (ai_mode_get_curr_mode(&mode) == OPRT_OK) {
+            uint8_t result[] = {mode == AI_CHAT_MODE_WAKEUP, rc != OPRT_OK};
+            ai_ui_disp_msg(AI_UI_DISP_A100_MODE, result, sizeof(result));
+        }
+        break;
+    }
+#endif
+    case AI_UI_ACT_READ_POWER:
+        app_dp_refresh_power_ui();
+        break;
+    case AI_UI_ACT_READ_VOLUME:
+    case AI_UI_ACT_SET_VOLUME: {
+        if (action == AI_UI_ACT_SET_VOLUME && data && len == 1) {
+            if (app_dp_set_volume(data[0]) != OPRT_OK) {
+                PR_WARN("A100 volume update failed");
+            }
+        }
+        int volume = ai_chat_get_volume();
+        if (volume >= 0 && volume <= 100) {
+            uint8_t value = volume;
+            ai_ui_disp_msg(AI_UI_DISP_VOLUME_VALUE, &value, 1);
+        }
+        break;
+    }
+#endif
 #if defined(ENABLE_COMP_AI_VIDEO) && (ENABLE_COMP_AI_VIDEO == 1)
     case AI_UI_ACT_OPEN_CAMERA:
         sg_ai_vision_enabled = false;

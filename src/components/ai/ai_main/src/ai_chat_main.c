@@ -31,6 +31,7 @@
 #include "ai_agent.h"
 #include "ai_manage_mode.h"
 #include "ai_chat_main.h"
+#include "ai_mode_a100.h"
 /***********************************************************
 ************************macro define************************
 ***********************************************************/
@@ -204,6 +205,11 @@ static int __ai_audio_output(uint8_t *data, uint16_t datalen)
     uint64_t   pts = 0;
     uint64_t   timestamp = 0;
 
+#if A100_DUAL_VOICE
+    if (!a100_voice_sending()) {
+        return OPRT_OK;
+    }
+#endif
     if(false == sg_ai_agent_inited) {
         return OPRT_OK;
     }
@@ -317,6 +323,13 @@ static OPERATE_RET __ai_chat_mode_open_button(void)
 static int __ai_mqtt_connected_evt(void *data)
 {
     OPERATE_RET rt = OPRT_OK;
+#if A100_DUAL_VOICE
+    if (!sg_ai_agent_inited) {
+        TUYA_CALL_ERR_RETURN(ai_agent_init());
+        sg_ai_agent_inited = true;
+    }
+    return rt;
+#else
     uint32_t mode = sg_ai_default_mode;
     int vol = sg_ai_default_vol;
 
@@ -329,10 +342,14 @@ static int __ai_mqtt_connected_evt(void *data)
     sg_ai_agent_inited = true;
 
     return rt;
+#endif
 }
 
 static OPERATE_RET __ai_chat_mode_register(void)
 {
+#if A100_DUAL_VOICE
+    return a100_voice_register();
+#else
     OPERATE_RET rt = OPRT_OK;
 
 #if defined(ENABLE_COMP_AI_MODE_HOLD) && (ENABLE_COMP_AI_MODE_HOLD == 1)
@@ -352,6 +369,7 @@ static OPERATE_RET __ai_chat_mode_register(void)
 #endif
 
     return rt;
+#endif
 }
 
 
@@ -406,7 +424,11 @@ OPERATE_RET ai_chat_init(AI_CHAT_MODE_CFG_T *cfg)
 
 #if defined(ENABLE_COMP_AI_AUDIO) && (ENABLE_COMP_AI_AUDIO == 1)
     AI_AUDIO_INPUT_CFG_T input_cfg= {
+#if A100_DUAL_VOICE
+        .vad_mode      = AI_AUDIO_VAD_AUTO,
+#else
         .vad_mode      = AI_AUDIO_VAD_MANUAL,
+#endif
         .vad_off_ms    = AI_AUDIO_VAD_OFF_TIME,
         .vad_active_ms = AI_AUDIO_VAD_ACTIVE_TIME,
         .slice_ms      = AI_AUDIO_SLICE_TIME,
@@ -418,7 +440,12 @@ OPERATE_RET ai_chat_init(AI_CHAT_MODE_CFG_T *cfg)
 
 #if (defined(ENABLE_COMP_AI_MODE_WAKEUP) && (ENABLE_COMP_AI_MODE_WAKEUP == 1)) || \
     (defined(ENABLE_COMP_AI_MODE_FREE) && (ENABLE_COMP_AI_MODE_FREE == 1))
+#if A100_DUAL_VOICE
+    TUYA_CALL_ERR_RETURN(ai_mode_init(mode));
+    TUYA_CALL_ERR_LOG(a100_voice_enable_kws());
+#else
     TUYA_CALL_ERR_LOG(tkl_kws_init());
+#endif
 #endif
 
     TUYA_CALL_ERR_LOG(ai_audio_player_set_vol(vol));
@@ -428,7 +455,11 @@ OPERATE_RET ai_chat_init(AI_CHAT_MODE_CFG_T *cfg)
 
     THREAD_CFG_T thrd_cfg = {
         .priority = THREAD_PRIO_5,
-        .stackDepth = 3* 1024,
+#if A100_DUAL_VOICE
+        .stackDepth = 6 * 1024,
+#else
+        .stackDepth = 3 * 1024,
+#endif
         .thrdname = "ai_chat_mode",
     };
 
@@ -436,7 +467,9 @@ OPERATE_RET ai_chat_init(AI_CHAT_MODE_CFG_T *cfg)
                                                      __ai_chat_mode_task, NULL, &thrd_cfg));
 
 #if defined(ENABLE_BUTTON) && (ENABLE_BUTTON == 1)
-    TUYA_CALL_ERR_LOG(__ai_chat_mode_open_button());
+    if (!cfg->app_handles_keys) {
+        TUYA_CALL_ERR_LOG(__ai_chat_mode_open_button());
+    }
 #endif
     PR_DEBUG("ai chat mode init mode %d success", mode);
 
@@ -458,7 +491,7 @@ OPERATE_RET ai_chat_set_volume(int volume)
 
     /* Save volume */
     ai_mode_get_curr_mode(&mode);
-    __ai_chat_save_config(mode, volume);
+    rt = __ai_chat_save_config(mode, volume);
 
 #endif
 
@@ -482,3 +515,41 @@ int ai_chat_get_volume(void)
     return volume;
 }
 
+
+#if A100_DUAL_VOICE
+OPERATE_RET ai_chat_select_mode(AI_CHAT_MODE_E mode)
+{
+    AI_CHAT_MODE_E previous;
+    if ((mode != AI_CHAT_MODE_WAKEUP && mode != AI_CHAT_MODE_FREE) ||
+        ai_mode_get_curr_mode(&previous) != OPRT_OK || ai_mode_get_state() != AI_MODE_STATE_IDLE) {
+        return OPRT_INVALID_PARM;
+    }
+    if (previous == mode) {
+        return OPRT_OK;
+    }
+    int volume = ai_chat_get_volume();
+    if (volume < 0 || volume > 100) {
+        return OPRT_COM_ERROR;
+    }
+    OPERATE_RET rt = ai_mode_switch(mode);
+    if (rt == OPRT_OK) {
+        rt = __ai_chat_save_config(mode, volume);
+        if (rt != OPRT_OK) {
+            ai_mode_switch(previous);
+        }
+    }
+    return rt;
+}
+#endif
+
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+OPERATE_RET a100_save_current_volume(void)
+{
+    AI_CHAT_MODE_E mode;
+    int volume = ai_chat_get_volume();
+    if (volume < 0 || volume > 100 || ai_mode_get_curr_mode(&mode) != OPRT_OK) {
+        return OPRT_COM_ERROR;
+    }
+    return __ai_chat_save_config(mode, volume);
+}
+#endif

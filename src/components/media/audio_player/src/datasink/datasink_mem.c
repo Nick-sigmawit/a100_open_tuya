@@ -19,12 +19,20 @@
 
 #include "tal_api.h"
 #include "datasink_cfg.h"
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+#include "svc_ai_player.h"
+#endif
 #include "tuya_ringbuf.h"
 
 typedef struct {
     TUYA_RINGBUFF_T ringbuf;
     MUTEX_HANDLE mutex;
     bool eof;
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    bool primed;
+    bool first_data;
+    uint32_t first_ms;
+#endif
 } MEM_DATASINK_CTX_T;
 
 OPERATE_RET datasink_mem_start(char *value, void* *handle)
@@ -36,6 +44,10 @@ OPERATE_RET datasink_mem_start(char *value, void* *handle)
         tal_mutex_lock(ctx->mutex);
         tuya_ring_buff_reset(ctx->ringbuf);
         ctx->eof = false;
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+        ctx->primed = false;
+        ctx->first_data = false;
+#endif
         tal_mutex_unlock(ctx->mutex);
 
         return OPRT_OK;
@@ -145,12 +157,30 @@ OPERATE_RET datasink_mem_read(void* handle, uint8_t *data, uint32_t len, uint32_
     int rt = 0;
 
     tal_mutex_lock(ctx->mutex);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    // Only prime streaming replies. Never delay EOF, short prompts or later frames.
+    if (!ctx->primed && !ctx->eof && a100_player_in_chat()) {
+        uint32_t available = tuya_ring_buff_used_size_get(ctx->ringbuf);
+        uint32_t now = (uint32_t)tal_system_get_millisecond();
+        if (available && !ctx->first_data) {
+            ctx->first_data = true;
+            ctx->first_ms = now;
+        }
+        if (!available || (available < 2048 && now - ctx->first_ms < 120u)) {
+            *out_len = 0;
+            tal_mutex_unlock(ctx->mutex);
+            return OPRT_OK;
+        }
+    }
+    ctx->primed = true;
+#endif
     rt = tuya_ring_buff_read(ctx->ringbuf, (char *)data, len);
+    bool eof = ctx->eof;
     tal_mutex_unlock(ctx->mutex);
 
     *out_len = rt;
 
-    if((rt == 0) && (ctx->eof == true)) {
+    if((rt == 0) && eof) {
         return OPRT_NOT_FOUND; // eof
     } else {
         return OPRT_OK;

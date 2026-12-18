@@ -103,6 +103,9 @@ void ai_chat_ui_handle_event(AI_NOTIFY_EVENT_T *event)
         text = (AI_NOTIFY_TEXT_T *)event->data;
 
         if (text && text->datalen > 0 && text->data) {
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+            ai_ui_disp_msg(AI_UI_DISP_A100_CAPTION, (uint8_t *)text->data, text->datalen);
+#endif
             ai_ui_disp_msg(AI_UI_DISP_USER_MSG, (uint8_t *)text->data, text->datalen);
         }
     } break;
@@ -142,6 +145,12 @@ void ai_chat_ui_handle_event(AI_NOTIFY_EVENT_T *event)
     } break;
     case AI_USER_EVT_MODE_STATE_UPDATE: {
         AI_MODE_STATE_E state = (AI_MODE_STATE_E)(event->data);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+        uint8_t phase = state == AI_MODE_STATE_SPEAK ? 3 :
+                        state == AI_MODE_STATE_THINK || state == AI_MODE_STATE_UPLOAD ? 2 :
+                        state == AI_MODE_STATE_LISTEN ? 1 : 0;
+        ai_ui_disp_msg(AI_UI_DISP_CHAT_STATE, &phase, sizeof(phase));
+#endif
         __ai_chat_disp_mode_state(state);
     } break;
     case AI_USER_EVT_MODE_SWITCH: {

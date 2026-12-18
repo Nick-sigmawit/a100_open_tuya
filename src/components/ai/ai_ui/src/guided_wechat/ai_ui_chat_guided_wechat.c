@@ -22,6 +22,7 @@
 #include "ai_ui_chat_guided_wechat.h"
 #include "guided_wechat_locale.h"
 #include "guided_wechat_state.h"
+#include "a100_ui.h"
 
 extern void ai_chat_ui_refresh_locale(void);
 
@@ -913,6 +914,9 @@ static OPERATE_RET __guided_ui_init(void)
     lv_obj_t *menu_icon;
 
     TUYA_CALL_ERR_RETURN(guided_wechat_core_init());
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    return a100_ui_init();
+#endif
     language_selected = guided_wechat_locale_load();
     reprovision_pending = guided_wechat_reprovision_pending();
     if (reprovision_pending) {
