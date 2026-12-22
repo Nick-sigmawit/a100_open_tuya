@@ -7,7 +7,6 @@
 #include "tal_kv.h"
 #include "ai_ui_locale.h"
 
-#define AI_UI_LOCALE_KEY "guided_wechat_lang"
 
 // Keep the existing KV encoding: 0 Chinese, 1 English, 2 Korean, 3 Japanese.
 static unsigned sg_locale;

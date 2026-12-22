@@ -13,3 +13,4 @@ bool a100_remove_legacy_storage(void);
 bool a100_storage_is_ready(void);
 int a100_storage_capacity(uint64_t *available, uint64_t *total);
 void a100_font_uart_init(bool mounted);
+bool a100_font_block_import(bool block);

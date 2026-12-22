@@ -145,6 +145,10 @@ void a100_flush_volume(bool force)
         return;
     }
     tal_mutex_lock(s_lock);
+    if (a100_system_resetting()) {
+        tal_mutex_unlock(s_lock);
+        return;
+    }
     uint32_t now = (uint32_t)tal_system_get_millisecond();
     if (__atomic_load_n(&s_volume_dirty, __ATOMIC_RELAXED) && (force || now - s_last_volume_ms >= 2000u)) {
         if (a100_save_current_volume() == OPRT_OK) {

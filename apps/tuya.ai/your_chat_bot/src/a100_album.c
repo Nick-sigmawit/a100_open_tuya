@@ -5,6 +5,7 @@
 #include "bk_filesystem.h"
 #include "tuya_file_storage_dld.h"
 #include "a100_media.h"
+#include "a100_ui.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -83,7 +84,8 @@ static a100_media_t *read_photo(const char *path, bool validate)
 // Even IDs are stills, odd IDs are GIFs. ID 2 is the original 08-1 home.bin.
 // The directory itself is the durable index. Only complete, renamed files count.
 #define ALBUM_MAX 1024
-static MUTEX_HANDLE album_lock;
+static MUTEX_HANDLE album_lock, album_io;
+static bool album_closed, batch_active;
 static uint32_t *entries;
 static uint32_t serial = 1, removal;
 static a100_album_state_t state;
@@ -169,7 +171,11 @@ a100_media_t *a100_album_load(uint32_t id)
     if (id < 2) return NULL;
     char path[48];
     photo_path(id, path);
-    return read_photo(path, false);
+    if (!album_io) return NULL;
+    tal_mutex_lock(album_io);
+    a100_media_t *image = album_closed ? NULL : read_photo(path, false);
+    tal_mutex_unlock(album_io);
+    return image;
 }
 
 bool a100_album_delete(uint32_t id)
@@ -177,7 +183,7 @@ bool a100_album_delete(uint32_t id)
     if (!album_lock || !id) return false;
     tal_mutex_lock(album_lock);
     bool ok = false;
-    for (unsigned i = 0; !removal && i < state.count[0] + state.count[1]; ++i) {
+    for (unsigned i = 0; !album_closed && !removal && i < state.count[0] + state.count[1]; ++i) {
         if (entries[i] == id) {
             removal = id;
             ok = true;
@@ -198,6 +204,8 @@ void a100_album_service(void)
     if (!id) return;
     char path[48];
     photo_path(id, path);
+    tal_mutex_lock(album_io);
+    if (album_closed) { tal_mutex_unlock(album_io); return; }
     bool ok = tkl_fs_remove(path) == 0;
     tal_mutex_lock(album_lock);
     unsigned count = state.count[0] + state.count[1];
@@ -212,6 +220,7 @@ void a100_album_service(void)
     state.removed = id;
     removal = 0;
     tal_mutex_unlock(album_lock);
+    tal_mutex_unlock(album_io);
     PR_NOTICE("A100 album delete id=%u ok=%d", (unsigned)id, ok);
 }
 
@@ -274,9 +283,10 @@ static OPERATE_RET commit_photo(FILE_DL_TRANS_END_INFO_T *end)
 }
 
 // Tuya dispatches the events serially on WORKQ_SYSTEM. No Flash I/O runs on LVGL.
-static OPERATE_RET album_event(FILE_DL_NOTIFY_TYPE_E event, void *info, char **error)
+static OPERATE_RET handle_album_event(FILE_DL_NOTIFY_TYPE_E event, void *info, char **error)
 {
     (void)error;
+    a100_idle_activity();
     switch (event) {
     case FILE_DL_TYPE_START: {
         FILE_DL_START_INFO_T *start = info;
@@ -337,6 +347,67 @@ static OPERATE_RET album_event(FILE_DL_NOTIFY_TYPE_E event, void *info, char **e
     }
 }
 
+static OPERATE_RET album_event(FILE_DL_NOTIFY_TYPE_E event, void *info, char **error)
+{
+    tal_mutex_lock(album_io);
+    OPERATE_RET rc = OPRT_COM_ERROR;
+    if (!album_closed) {
+        rc = handle_album_event(event, info, error);
+        if (event == FILE_DL_TYPE_START) batch_active = rc == OPRT_OK;
+        if (event == FILE_DL_TYPE_END || rc < 0) batch_active = false;
+    }
+    tal_mutex_unlock(album_io);
+    return rc;
+}
+
+// The album index contains only validated device-generated paths. Delete from
+// the end so a failed operation leaves a consistent, retryable index.
+void a100_album_resume(void)
+{
+    tal_mutex_lock(album_io);
+    tal_mutex_lock(album_lock);
+    album_closed = false;
+    tal_mutex_unlock(album_lock);
+    tal_mutex_unlock(album_io);
+}
+
+bool a100_album_clear(void)
+{
+    if (!album_io || !album_lock) return false;
+    tal_mutex_lock(album_io);
+    tal_mutex_lock(album_lock);
+    bool ok = !album_closed && !batch_active && !sink && !removal;
+    if (ok) album_closed = true;
+    tal_mutex_unlock(album_lock);
+    if (!ok) {
+        tal_mutex_unlock(album_io);
+        return false;
+    }
+    unsigned count = state.count[0] + state.count[1];
+    if (!tkl_faccess(STAGING, 0) && tkl_fs_remove(STAGING)) ok = false;
+    while (ok && count) {
+        uint32_t id = entries[count - 1];
+        char path[48];
+        photo_path(id, path);
+        if (tkl_fs_remove(path)) {
+            ok = false;
+            break;
+        }
+        --count;
+        tal_mutex_lock(album_lock);
+        state.count[id & 1]--;
+        state.latest = state.removed = 0;
+        state.revision++;
+        tal_mutex_unlock(album_lock);
+    }
+    tal_mutex_lock(album_lock);
+    album_closed = ok;
+    tal_mutex_unlock(album_lock);
+    tal_mutex_unlock(album_io);
+    PR_NOTICE("A100 system reset album remaining=%u ok=%d", count, ok);
+    return ok;
+}
+
 void a100_album_init(void)
 {
     if (tkl_faccess(ALBUM_DIR, 0) && tkl_fs_mkdir(ALBUM_DIR)) {
@@ -345,7 +416,7 @@ void a100_album_init(void)
     }
     discard_photo();
     entries = tal_psram_malloc(ALBUM_MAX * sizeof(*entries));
-    if (!entries || !scan_album() || tal_mutex_create_init(&album_lock)) {
+    if (!entries || !scan_album() || tal_mutex_create_init(&album_io) || tal_mutex_create_init(&album_lock)) {
         PR_WARN("A100 album scan failed");
         if (entries) tal_psram_free(entries);
         entries = NULL;

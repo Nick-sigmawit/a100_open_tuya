@@ -543,6 +543,11 @@ OPERATE_RET ai_chat_select_mode(AI_CHAT_MODE_E mode)
 #endif
 
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+OPERATE_RET a100_save_chat_defaults(void)
+{
+    return __ai_chat_save_config(AI_CHAT_MODE_WAKEUP, 50);
+}
+
 OPERATE_RET a100_save_current_volume(void)
 {
     AI_CHAT_MODE_E mode;

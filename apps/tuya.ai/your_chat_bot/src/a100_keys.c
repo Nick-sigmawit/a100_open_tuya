@@ -2,6 +2,9 @@
 
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
 #include "a100_keys.h"
+#include "a100_ui.h"
+#include "ai_ui_locale.h"
+#include "a100_font_import.h"
 #include "app_dp.h"
 #include "a100_roles.h"
 #include "a100_media.h"
@@ -50,6 +53,49 @@ void a100_exit_chat(void)
 static uint32_t shutdown_at;
 static unsigned long_action;
 
+bool a100_system_resetting(void)
+{
+    return __atomic_load_n(&long_action, __ATOMIC_ACQUIRE) == 2;
+}
+
+static bool restore_preferences(void)
+{
+    const a100_display_prefs_t display = {.brightness=50, .animation=0, .autoplay=1, .seconds=10};
+    const uint8_t sleep_index = 2, chinese = '0';
+    return tal_kv_set(A100_DISPLAY_KEY, (const uint8_t *)&display, sizeof(display)) == OPRT_OK &&
+           tal_kv_set(A100_SLEEP_KEY, &sleep_index, 1) == OPRT_OK &&
+           tal_kv_set(AI_UI_LOCALE_KEY, &chinese, 1) == OPRT_OK &&
+           a100_save_chat_defaults() == OPRT_OK;
+}
+
+void a100_system_reset(void)
+{
+    unsigned expected = 0;
+    if (!__atomic_compare_exchange_n(&long_action, &expected, 2, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        a100_ui_reset_failed();
+        return;
+    }
+    if (tuya_iot_client_get() && a100_font_block_import(true)) {
+        if (a100_album_clear()) {
+            if (restore_preferences()) {
+                a100_roles_reset();
+                if (a100_media_purge_roles()) {
+                    PR_NOTICE("A100 system reset: preferences restored, album and roles cleared, keeping fonts");
+                    a100_clear_pairing();
+                    return;
+                }
+                PR_ERR("A100 system reset: role file removal failed");
+            } else {
+                PR_ERR("A100 system reset: preference write failed");
+            }
+            a100_album_resume();
+        }
+        a100_font_block_import(false);
+    }
+    __atomic_store_n(&long_action, 0, __ATOMIC_RELEASE);
+    a100_ui_reset_failed();
+}
+
 void a100_clear_pairing(void)
 {
     // Run on the application action thread, outside the button scan callback.
@@ -59,6 +105,11 @@ void a100_clear_pairing(void)
     tal_system_sleep(1000);
     tuya_iot_client_t *client = tuya_iot_client_get();
     if (!client) {
+        if (a100_system_resetting()) {
+            a100_album_resume();
+            a100_font_block_import(false);
+            a100_ui_reset_failed();
+        }
         __atomic_store_n(&long_action, 0, __ATOMIC_RELEASE);
         PR_ERR("A100 client not ready");
         return;
@@ -111,11 +162,30 @@ void a100_finish_shutdown(void)
     PR_ERR("A100 deep sleep returned");
 }
 
+// Runs on the action thread. Queued timeouts become stale on any new activity.
+void a100_auto_sleep(uint32_t generation)
+{
+    if (!a100_idle_current(generation) || a100_volume_in_chat() || ai_audio_player_is_playing()) return;
+    unsigned expected = 0;
+    if (!__atomic_compare_exchange_n(&long_action, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
+    if (!a100_idle_current(generation)) {
+        __atomic_store_n(&long_action, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    PR_NOTICE("A100 auto sleep timeout");
+    a100_exit_chat();
+    shutdown_at = tal_system_get_millisecond();
+    notify("Power off");
+    a100_finish_shutdown();
+}
+
 static void on_key(char *name, TDL_BUTTON_TOUCH_EVENT_E event, void *arg)
 {
     a100_key_t *key = strcmp(name, power.name) == 0 ? &power : &ai;
     PR_NOTICE("A100 GPIO%d event=%d arg=%u state=%d", key->pin, event, (unsigned)(uintptr_t)arg, ai_mode_get_state());
 
+    a100_idle_activity();
     // Wait for release before arming rising-edge wake. Ignore all other keys during teardown.
     if (__atomic_load_n(&long_action, __ATOMIC_ACQUIRE)) {
         if (key == &power && key->held && event == TDL_BUTTON_PRESS_UP) {

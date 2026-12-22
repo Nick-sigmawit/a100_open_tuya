@@ -96,6 +96,7 @@ OPERATE_RET ai_chat_init(AI_CHAT_MODE_CFG_T *cfg);
 OPERATE_RET ai_chat_set_volume(int volume);
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
 OPERATE_RET a100_save_current_volume(void);
+OPERATE_RET a100_save_chat_defaults(void);
 #endif
 
 /**

@@ -7,6 +7,7 @@
 #include "a100_font_import.h"
 #include "a100_font_data.h"
 #include "a100_media.h"
+#include "a100_ui.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -18,6 +19,15 @@ static QUEUE_HANDLE inbox, fonts;
 static THREAD_HANDLE worker;
 static char s_chip_id[65], s_boot_id[33];
 static bool storage_ready;
+enum { FONT_IDLE, FONT_WORKING, FONT_BLOCKED };
+static unsigned font_access;
+
+bool a100_font_block_import(bool block)
+{
+    unsigned expected = block ? FONT_IDLE : FONT_BLOCKED;
+    return __atomic_compare_exchange_n(&font_access, &expected, block ? FONT_BLOCKED : FONT_IDLE,
+                                       false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
 
 bool a100_storage_is_ready(void) { return storage_ready; }
 
@@ -186,12 +196,19 @@ static void font_worker(void *arg)
         if (font_size(i)) scan.available |= 1u << i;
     tal_queue_post(fonts, &scan, 0);
     for (;;) {
-        if (tal_queue_fetch(inbox, &frame, 1000) != OPRT_OK)
-            (void)a100_font_import_active();
-        else if (!frame.text[0])
-            load_face((uint8_t)frame.text[1]);
-        else
-            dispatch(frame.text);
+        bool received = tal_queue_fetch(inbox, &frame, 1000) == OPRT_OK;
+        unsigned expected = FONT_IDLE;
+        if (!__atomic_compare_exchange_n(&font_access, &expected, FONT_WORKING, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && expected == FONT_BLOCKED)
+            continue;
+        if (received) {
+            if (!frame.text[0]) load_face((uint8_t)frame.text[1]);
+            else {
+                a100_idle_activity();
+                dispatch(frame.text);
+            }
+        }
+        if (!a100_font_import_active()) __atomic_store_n(&font_access, FONT_IDLE, __ATOMIC_RELEASE);
     }
 }
 

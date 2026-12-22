@@ -2,6 +2,8 @@
 
 #include "tuya_cloud_types.h"
 
+#define A100_SLEEP_KEY "a100_sleep_v1"
+void a100_ui_reset_failed(void);
 #define A100_DISPLAY_KEY "a100_display_v1"
 typedef struct {
     uint8_t brightness, animation, autoplay, seconds;
@@ -10,3 +12,7 @@ typedef struct {
 OPERATE_RET a100_ui_init(void);
 void a100_ui_message(uint32_t type, const uint8_t *data, int len);
 void a100_ui_notify(const char *text);
+
+// Safe from the button and transfer workers. The UI thread owns the timer.
+void a100_idle_activity(void);
+bool a100_idle_current(uint32_t generation);

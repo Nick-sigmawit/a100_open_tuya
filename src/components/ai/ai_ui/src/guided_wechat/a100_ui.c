@@ -25,6 +25,8 @@
 
 static lv_font_t *external_font;
 static uint8_t *font_bytes;
+static size_t font_size;
+static lv_font_t *external_font_24;
 static uint8_t active_language, available_languages = 1, pending_language;
 static int selected_language = -1;
 static bool save_language;
@@ -101,18 +103,14 @@ static lv_image_dsc_t images[18];
 static unsigned used;
 static const lv_image_dsc_t *frames[2];
 
-static const lv_image_dsc_t *unpack(const a100_art_t *art)
+static const lv_image_dsc_t *decode_art(const a100_art_t *art, lv_image_dsc_t *img)
 {
-    if (used == sizeof(images) / sizeof(images[0])) {
-        return NULL;
-    }
     size_t count = art->w * art->h;
     uint16_t *dst = tal_psram_malloc(count * sizeof(*dst));
     if (!dst) {
         PR_ERR("A100 artwork allocation failed");
         return NULL;
     }
-    lv_image_dsc_t *img = &images[used++];
     *img = (lv_image_dsc_t){
         .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_RGB565,
                    .w = art->w, .h = art->h, .stride = art->w * 2},
@@ -123,6 +121,8 @@ static const lv_image_dsc_t *unpack(const a100_art_t *art)
         unsigned tag = *src++;
         size_t n = tag & 0x7fff;
         if (!n || n > count) {
+            tal_psram_free((void *)img->data);
+            img->data = NULL;
             return NULL;
         }
         if (tag & 0x8000) {
@@ -138,6 +138,14 @@ static const lv_image_dsc_t *unpack(const a100_art_t *art)
         count -= n;
     }
     return img;
+}
+
+static const lv_image_dsc_t *unpack(const a100_art_t *art)
+{
+    if (used == sizeof(images) / sizeof(images[0])) {
+        return NULL;
+    }
+    return decode_art(art, &images[used++]);
 }
 
 static lv_obj_t *box(lv_obj_t *parent, int w, int h, int y, uint32_t color)
@@ -166,14 +174,22 @@ static lv_obj_t *label(lv_obj_t *parent, const char *text, int w, int center_y, 
 }
 
 
-static lv_obj_t *text_at(const char *str, int y, int width)
+// Both native sizes share the active language's TTF buffer.
+static const lv_font_t *base_font(void)
+{
+    if (!external_font) return &lv_font_montserrat_24;
+    if (!external_font_24) {
+        external_font_24 = lv_tiny_ttf_create_data(font_bytes, font_size, 24);
+        if (!external_font_24) return page_font();
+        external_font_24->fallback = &lv_font_montserrat_24;
+    }
+    return external_font_24;
+}
+
+static lv_obj_t *base_text_at(const char *str, int y, int width)
 {
     lv_obj_t *obj = label(ui.panel, str, width, y - 180, WHITE);
-    if (y == 39 || y == 332) {
-        lv_obj_set_style_transform_pivot_x(obj, LV_PCT(50), 0);
-        lv_obj_set_style_transform_pivot_y(obj, LV_PCT(50), 0);
-        lv_obj_set_style_transform_scale(obj, 341, 0);
-    }
+    lv_obj_set_style_text_font(obj, base_font(), 0);
     return obj;
 }
 
@@ -187,6 +203,95 @@ static lv_obj_t *image_at(const a100_art_t *art, int x, int y)
     lv_image_set_src(obj, img);
     lv_obj_align(obj, LV_ALIGN_TOP_LEFT, x, y);
     return obj;
+}
+
+// This overlay owns its artwork separately: the quick page uses every image slot.
+#define CHARGE_GREEN 0x23c860
+static struct {
+    lv_obj_t *layer, *icon, *caption;
+    lv_image_dsc_t image;
+    uint32_t shown_at;
+    bool plugged, full_seen, announced, full, dismiss;
+} charger;
+
+static void hide_charger(void)
+{
+    if (!charger.layer) return;
+    lv_obj_delete(charger.layer);
+    charger.layer = charger.icon = charger.caption = NULL;
+    if (charger.image.data) {
+        lv_image_cache_drop(&charger.image);
+        tal_psram_free((void *)charger.image.data);
+        charger.image.data = NULL;
+    }
+}
+
+static void charger_release(lv_event_t *event)
+{
+    (void)event;
+    charger.dismiss = true;
+}
+
+static const char *charger_text(void)
+{
+    return charger.full ? TR("已充满", "Full", "충전 완료", "満充電") :
+                          TR("充电中", "Charging", "충전...", "充電中");
+}
+
+static void show_charger(bool full)
+{
+    hide_charger();
+    charger.full = full;
+    charger.dismiss = false;
+    charger.shown_at = lv_tick_get();
+    charger.layer = box(lv_screen_active(), 360, 360, 0, 0);
+    lv_obj_add_flag(charger.layer, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(charger.layer, charger_release, LV_EVENT_RELEASED, NULL);
+    lv_obj_t *ring = box(charger.layer, 240, 240, 60, 0);
+    lv_obj_set_style_radius(ring, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_border_width(ring, 4, 0);
+    lv_obj_set_style_border_color(ring, lv_color_hex(CHARGE_GREEN), 0);
+    const a100_art_t *art = full ? &art_charging_full : &art_charging_icon;
+    if (decode_art(art, &charger.image)) {
+        charger.icon = lv_image_create(charger.layer);
+        lv_image_set_src(charger.icon, &charger.image);
+        lv_obj_center(charger.icon);
+    }
+    charger.caption = label(charger.layer, charger_text(), 192, 0, CHARGE_GREEN);
+    lv_obj_align(charger.caption, LV_ALIGN_TOP_MID, 0, 320);
+    PR_NOTICE("A100 charging page full=%d", full);
+}
+
+static void charger_update(uint8_t state)
+{
+    if (state > 2) return;
+    if (state == 0) {
+        // The board already debounces both pins. Re-arm even after a manual dismissal.
+        hide_charger();
+        charger.plugged = charger.announced = charger.full_seen = false;
+        return;
+    }
+    bool inserted = !charger.plugged;
+    bool full = state == 2;
+    bool announce = inserted || (full && charger.announced && !charger.full_seen);
+    charger.plugged = true;
+    if (!announce || ui.chat || page() == TALK || page() == POWER || !ui.panel) return;
+    charger.announced = true;
+    charger.full_seen = full;
+    show_charger(full);
+}
+
+static void charger_tick(void)
+{
+    if (!charger.layer) return;
+    uint32_t elapsed = lv_tick_elaps(charger.shown_at);
+    if (charger.dismiss || ui.chat || page() == POWER || page() == TALK ||
+        (!charger.full && elapsed >= 6000)) {
+        hide_charger();
+    } else if (!charger.full && charger.icon) {
+        int32_t wave = lv_trigo_sin((elapsed % 1500) * 360 / 1500);
+        lv_obj_set_style_image_opa(charger.icon, 191 + wave * 63 / 32768, 0);
+    }
 }
 
 static void menu(void)
@@ -453,7 +558,7 @@ static void play_settings(void)
 {
     lv_color_t green = lv_color_hex(0x00e266);
     const char *title = TR("轮播设置", "Auto Play", "자동 재생", "自動再生");
-    text_at(title, 39, 184);
+    base_text_at(title, 39, 184);
     lv_obj_t *card = box(ui.panel, 280, 70, 98, SLATE);
     lv_obj_set_style_radius(card, 32, 0);
     lv_obj_t *caption = label(card, title, LV_SIZE_CONTENT, 0, WHITE);
@@ -548,6 +653,34 @@ static void settings_hint(const char *hint)
     lv_obj_remove_flag(ui.toast, LV_OBJ_FLAG_HIDDEN);
 }
 
+static bool reset_in_progress;
+static const uint16_t sleep_minutes[] = {0, 5, 10, 30, 60, 120, 180, 360, 720, 1440};
+#define SLEEP_COUNT (sizeof(sleep_minutes) / sizeof(sleep_minutes[0]))
+static uint8_t sleep_index;
+static uint32_t idle_generation, idle_seen, idle_since;
+static lv_obj_t *sleep_check;
+
+void a100_idle_activity(void)
+{
+    __atomic_add_fetch(&idle_generation, 1, __ATOMIC_RELAXED);
+}
+
+bool a100_idle_current(uint32_t generation)
+{
+    return generation == __atomic_load_n(&idle_generation, __ATOMIC_RELAXED);
+}
+
+static void load_sleep(void)
+{
+    uint8_t *value = NULL;
+    size_t len = 0;
+    sleep_index = 2; // Legacy A100 default: ten minutes.
+    if (tal_kv_get(A100_SLEEP_KEY, &value, &len) == OPRT_OK && value && len == 1 && *value < SLEEP_COUNT)
+        sleep_index = *value;
+    if (value) tal_kv_free(value);
+    idle_since = lv_tick_get();
+}
+
 static void option_click(lv_event_t *event)
 {
     if (ui.dirty || ui.priority >= 2) {
@@ -564,7 +697,18 @@ static void option_click(lv_event_t *event)
         uint8_t mode = index;
         ai_ui_notify_action(AI_UI_ACT_VOICE_MODE, &mode, sizeof(mode));
     } else if (page() == TIMEOUT) {
-        settings_hint(TR("自动休眠未启用", "Sleep timer unavailable", "자동 화면 끄기 사용 안 함", "自動スリープ無効"));
+        if (index >= SLEEP_COUNT) return;
+        uint8_t next = (uint8_t)index;
+        if (next != sleep_index && tal_kv_set(A100_SLEEP_KEY, &next, sizeof(next)) != OPRT_OK) {
+            settings_hint(TR("保存失败", "Save failed", "저장 실패", "保存失敗"));
+            return;
+        }
+        sleep_index = next;
+        a100_idle_activity();
+        if (sleep_check) {
+            lv_obj_set_parent(sleep_check, lv_event_get_target(event));
+            lv_obj_align(sleep_check, LV_ALIGN_RIGHT_MID, -20, 0);
+        }
     }
 }
 
@@ -579,7 +723,7 @@ static void option_list(page_t p)
                            TR("24小时", "24 Hours", "24시간", "24時間")};
     unsigned count = p == LANGUAGE ? sizeof(languages) / sizeof(languages[0]) :
                      p == CHAT_MODE ? sizeof(modes) / sizeof(modes[0]) : sizeof(times) / sizeof(times[0]);
-    lv_obj_t *title = text_at(p == LANGUAGE ? TR("语言", "Language", "언어", "言語") : p == CHAT_MODE ? TR("AI模式", "AI mode", "AI 모드", "AIモード") :
+    lv_obj_t *title = base_text_at(p == LANGUAGE ? TR("语言", "Language", "언어", "言語") : p == CHAT_MODE ? TR("AI模式", "AI mode", "AI 모드", "AIモード") :
             TR("自动休眠", "Screen Timeout", "자동 화면 끄기", "自動スリープ"), 39, 212);
     lv_obj_t *list = settings_list();
     if (p == LANGUAGE) language_title = title;
@@ -601,11 +745,12 @@ static void option_list(page_t p)
             lv_obj_t *name = label(card, p == TIMEOUT ? times[i] : modes[i], LV_SIZE_CONTENT, 0, WHITE);
             lv_obj_align(name, LV_ALIGN_LEFT_MID, p == TIMEOUT ? 20 : 16, 0);
         }
-        if ((p == LANGUAGE && i == active_language) || (p == TIMEOUT && i == 0) ||
+        if ((p == LANGUAGE && i == active_language) || (p == TIMEOUT && i == sleep_index) ||
             (p == CHAT_MODE && i == ui.voice_mode)) {
             const lv_image_dsc_t *img = unpack(&art_selected_alpha);
             if (img) {
                 lv_obj_t *check = lv_image_create(card);
+                if (p == TIMEOUT) sleep_check = check;
                 lv_image_set_src(check, img);
                 lv_obj_align(check, LV_ALIGN_RIGHT_MID, -20, 0);
             }
@@ -613,25 +758,33 @@ static void option_list(page_t p)
     }
 }
 
+// Legacy coordinates are relative to the settings content area below the header.
+enum { RESET_TOP = 68, RESET_BUTTON_Y = RESET_TOP + 160, RESET_BUTTON_HEIGHT = 52 };
+
 static void reset_confirmation(void)
 {
-    const int y = 228;
-    label(ui.panel, TR("确定要还原所有数据？", "Are you sure to reset all data?", "모든 데이터를 초기화할까요?", "すべてのデータを初期化しますか？"), 300, -22, WHITE);
+    if (reset_in_progress) {
+        label(ui.panel, TR("正在还原，请勿断电", "Resetting. Keep power on", "초기화...", "初期化中..."), 290, 0, WHITE);
+        return;
+    }
+    const int y = RESET_BUTTON_Y;
+    const lv_font_t *face = base_font();
+    lv_obj_t *tip = label(ui.panel, TR("确定要还原所有数据？", "Are you sure to reset all data?", "모든 데이터를 초기화하시겠습니까?", "すべてのデータをリセットしますか？"), 320, 0, WHITE);
+    lv_obj_set_style_text_font(tip, face, 0);
+    lv_obj_align(tip, LV_ALIGN_TOP_MID, 0, RESET_TOP + 80);
     for (unsigned i = 0; i < 2; ++i) {
-        lv_obj_t *btn = box(ui.panel, 120, 52, y, i ? 0xbbbbbb : 0xff0000);
+        lv_obj_t *btn = box(ui.panel, 120, RESET_BUTTON_HEIGHT, y, i ? 0xbbbbbb : 0xff0000);
         lv_obj_align(btn, LV_ALIGN_TOP_LEFT, 50 + 138 * i, y);
         lv_obj_set_style_radius(btn, 32, 0);
         const char *title = i ? TR("取消", "Cancel", "취소", "キャンセル") : TR("确认", "Confirm", "확인", "確認");
-        lv_obj_t *caption = label(btn, title, 98, 0, WHITE);
-        lv_obj_set_style_transform_pivot_x(caption, LV_PCT(50), 0);
-        lv_obj_set_style_transform_pivot_y(caption, LV_PCT(50), 0);
-        lv_obj_set_style_transform_scale(caption, 320, 0);
+        lv_obj_t *caption = label(btn, title, 120, 0, WHITE);
+        lv_obj_set_style_text_font(caption, face, 0);
     }
 }
 
 static void system_settings(void)
 {
-    text_at(TR("系统设置", "System Setting", "기기 설정", "システム設定"), 39, 184);
+    base_text_at(TR("系统设置", "System Setting", "기기 설정", "システム設定"), 39, 212);
     lv_obj_t *list = settings_list();
     const struct {
         const char *title;
@@ -641,9 +794,9 @@ static void system_settings(void)
         [SYS_PICTURES]   = {TR("图片管理", "Manage Pictures", "사진 관리", "画像管理"), &art_pic_manage_icon_alpha},
         [SYS_ANIMATIONS] = {TR("动画管理", "Manage Animations", "동화상 관리", "アニメーション管理"), &art_ani_manage_icon_alpha},
         [SYS_AI]         = {TR("AI模式", "AI mode", "AI 모드", "AIモード"), &art_ai_mode_icon_alpha},
-        [SYS_CHEER]      = {TR("应援灯", "Cheering Light", "조명", "応援ライト"), &art_power_off_icon_alpha},
+        [SYS_CHEER]      = {TR("应援灯", "Cheering Light", "조명", "応援ライト"), &art_cheer_light},
         [SYS_SLEEP]      = {TR("自动休眠", "Screen Timeout", "자동 화면 끄기", "自動スリープ"), &art_power_off_icon_alpha},
-        [SYS_RESET]      = {TR("还原", "Factory Reset", "초기화", "初期化"), &art_reset_icon_alpha},
+        [SYS_RESET]      = {TR("系统还原", "System Reset", "기기 초기화", "システム初期化"), &art_reset_icon_alpha},
     };
     for (unsigned i = 0; i < sizeof(items) / sizeof(items[0]); ++i) {
         lv_obj_t *card = box(list, 280, 70, 10 + i * 80, SLATE);
@@ -701,7 +854,7 @@ static void refresh_about_memory(void)
 
 static void about(void)
 {
-    text_at(TR("关于", "About", "정보", "情報"), 39, 184);
+    base_text_at(TR("关于", "About", "정보", "情報"), 39, 184);
     lv_obj_t *list = settings_list();
     char counts[2][16];
     const char memory[] = "--";
@@ -819,7 +972,7 @@ static void album_select(int step)
     if (count && step) *pos = (*pos + count + step) % count;
     selected_id = count ? a100_album_at(gif, *pos) : 0;
     delete_press_id = 0;
-    if (album_controls) lv_obj_add_flag(album_controls, LV_OBJ_FLAG_HIDDEN);
+    if (manager() && album_controls) lv_obj_add_flag(album_controls, LV_OBJ_FLAG_HIDDEN);
     if (!selected_id) {
         a100_media_request(-1, -1);
         clear_panel();
@@ -924,6 +1077,7 @@ static void clear_panel(void)
     album_controls = NULL;
     delete_press_id = 0;
     ui.subtitle = NULL;
+    sleep_check = NULL;
     language_title = language_exit = NULL;
     ui.battery = ui.battery_unknown = NULL;
     ui.wifi_icon = ui.wifi_text = NULL;
@@ -1058,7 +1212,7 @@ static void role_picker(void)
     }
     if (!role_present(preview)) {
         label(ui.panel, TR("暂无角色", "No roles", "친구 없음", "ロールなし"), 220, 0, 0xaaaaaa);
-        text_at(TR("退出", "Exit", "나가기", "終了"), 332, 132);
+        base_text_at(TR("退出", "Exit", "나가기", "終了"), 332, 132);
         return;
     }
 
@@ -1113,10 +1267,22 @@ static void draw(void)
         request_chat();
         return;
     }
+    PR_NOTICE("A100 UI page=%d chat=%d", p, ui.chat);
+    if (p == HOME) {
+        // Keep the outgoing scene until update_role_image can swap in the first
+        // decoded frame. album_select handles the actual empty-album artwork.
+        album_select(0);
+        if (!same_page && media_pending) {
+            // Block old page controls without taking a second framebuffer.
+            lv_obj_t *shield = box(ui.panel, 360, 360, 0, 0);
+            lv_obj_set_style_bg_opa(shield, LV_OPA_TRANSP, 0);
+            lv_obj_add_flag(shield, LV_OBJ_FLAG_CLICKABLE);
+        }
+        return;
+    }
     clear_panel();
     a100_media_request(-1, -1);
-    PR_NOTICE("A100 UI page=%d chat=%d", p, ui.chat);
-    uint32_t bg = p == HOME ? YELLOW : (p == TALK || p == GUIDE || p == NO_NETWORK) ? WHITE : 0;
+    uint32_t bg = (p == TALK || p == GUIDE || p == NO_NETWORK) ? WHITE : 0;
     lv_obj_set_style_bg_color(ui.panel, lv_color_hex(bg), 0);
     switch (p) {
     case POWER:
@@ -1132,14 +1298,13 @@ static void draw(void)
     case RESET_CONFIRM:
         reset_confirmation();
         return;
-    case HOME:
-        album_select(0);
+    case HOME: // Handled before clearing the outgoing scene.
         return;
     case TALK:
         request_chat();
         return;
     case SETTINGS:
-        text_at(TR("设置", "Settings", "설정", "設定"), 39, 184);
+        base_text_at(TR("设置", "Settings", "설정", "設定"), 39, 184);
         menu();
         break;
     case QUICK:
@@ -1179,7 +1344,7 @@ static void draw(void)
         break;
     }
     }
-    lv_obj_t *exit_label = text_at(TR("退出", "Exit", "나가기", "終了"), 332, 132);
+    lv_obj_t *exit_label = base_text_at(TR("退出", "Exit", "나가기", "終了"), 332, 132);
     if (p == LANGUAGE) language_exit = exit_label;
     if (p == GUIDE) {
         lv_obj_set_style_text_color(exit_label, lv_color_black(), 0);
@@ -1209,11 +1374,14 @@ static void tap(int x, int y)
     } else if (p == NO_NETWORK) {
         back();
     } else if (p == RESET_CONFIRM) {
-        if (y >= 228 && y < 280) {
+        if (y >= RESET_BUTTON_Y && y < RESET_BUTTON_Y + RESET_BUTTON_HEIGHT) {
             if (x >= 188 && x < 308) {
                 back();
             } else if (x >= 50 && x < 170) {
-                settings_hint(TR("还原功能未启用", "Reset unavailable", "초기화 사용 안 함", "初期化無効"));
+                if (reset_in_progress) return;
+                reset_in_progress = true;
+                ui.dirty = true;
+                ai_ui_notify_action(AI_UI_ACT_A100_SYSTEM_RESET, NULL, 0);
             }
         }
     } else if (manager()) {
@@ -1239,7 +1407,7 @@ static void tap(int x, int y)
 static void touch(lv_event_t *event)
 {
     lv_indev_t *input = lv_indev_active();
-    if (!input || ui.dirty || (pending_language && page() == LANGUAGE) || page() == POWER || ui.priority >= 2) {
+    if (!input || ui.dirty || reset_in_progress || (pending_language && page() == LANGUAGE) || page() == POWER || ui.priority >= 2) {
         ui.pressed = false;
         return;
     }
@@ -1340,7 +1508,7 @@ static unsigned locale_index(unsigned language)
     return language <= 1 ? 1 - language : language;
 }
 
-static void apply_font(lv_font_t *font, uint8_t *bytes, uint8_t language)
+static void apply_font(lv_font_t *font, uint8_t *bytes, size_t size, uint8_t language)
 {
     lv_font_t *previous = external_font;
     uint8_t *old_bytes = font_bytes;
@@ -1357,8 +1525,17 @@ static void apply_font(lv_font_t *font, uint8_t *bytes, uint8_t language)
     active_language = language;
     external_font = font;
     font_bytes = bytes;
+    font_size = size;
+    if (charger.caption) {
+        lv_obj_set_style_text_font(charger.caption, page_font(), 0);
+        lv_label_set_text(charger.caption, charger_text());
+    }
     lv_obj_set_style_text_font(ui.message, page_font(), 0);
     lv_obj_set_height(ui.message, page_font()->line_height);
+    if (external_font_24) {
+        lv_tiny_ttf_destroy(external_font_24);
+        external_font_24 = NULL;
+    }
     if (previous) {
         lv_tiny_ttf_destroy(previous);
         tal_psram_free(old_bytes);
@@ -1369,14 +1546,14 @@ static void apply_font(lv_font_t *font, uint8_t *bytes, uint8_t language)
 static void select_language(unsigned language, bool persist)
 {
     if (language == active_language || language == A100_EN) {
-        if (language != active_language) apply_font(NULL, NULL, A100_EN);
+        if (language != active_language) apply_font(NULL, NULL, 0, A100_EN);
         if (persist) ai_ui_locale_set_index(locale_index(language));
         if (persist && page() == LANGUAGE) back();
         return;
     }
     // Detach every label before releasing the old face. Keep only one TTF in PSRAM.
     pending_language = language;
-    if (external_font || page() == LANGUAGE) apply_font(NULL, NULL, A100_EN);
+    if (external_font || page() == LANGUAGE) apply_font(NULL, NULL, 0, A100_EN);
     if (!a100_font_request(language)) {
         pending_language = 0;
         ui.dirty = true;
@@ -1432,7 +1609,7 @@ static void service_language(void)
         return;
     }
     font->fallback = ai_ui_get_text_font();
-    apply_font(font, file.data, file.language);
+    apply_font(font, file.data, file.size, file.language);
     if (save_language) {
         ai_ui_locale_set_index(locale_index(file.language));
         if (page() == LANGUAGE) back();
@@ -1440,12 +1617,31 @@ static void service_language(void)
     PR_NOTICE("A100 font loaded lang=%u bytes=%u", file.language, file.size);
 }
 
+static void poll_sleep(void)
+{
+    uint32_t generation = __atomic_load_n(&idle_generation, __ATOMIC_RELAXED);
+    uint32_t delay = sleep_minutes[sleep_index] * 60000u;
+    if (!delay || page() == POWER || ui.chat || pending_language || (page() == ROLE && roles.status == ROLE_SWITCHING) ||
+        deleting_id || generation != idle_seen) {
+        idle_since = lv_tick_get();
+        idle_seen = generation;
+        return;
+    }
+    // LVGL records touch activity even inside nested lists and sliders.
+    if (lv_tick_elaps(idle_since) < delay || lv_display_get_inactive_time(NULL) < delay) return;
+    idle_since = lv_tick_get();
+    ai_ui_notify_action(AI_UI_ACT_A100_SLEEP, (uint8_t *)&generation, sizeof(generation));
+}
+
 static void tick(lv_timer_t *timer)
 {
     (void)timer;
     service_language();
+    charger_tick();
+    if (lv_display_get_inactive_time(NULL) < 60) a100_idle_activity();
     if (lv_tick_elaps(ui.poll_at) >= 500) {
         ui.poll_at = lv_tick_get();
+        poll_sleep();
         refresh_about_memory();
         refresh_network();
     }
@@ -1485,9 +1681,22 @@ static void tick(lv_timer_t *timer)
     }
 }
 
+void a100_ui_reset_failed(void)
+{
+    lv_vendor_disp_lock();
+    reset_in_progress = false;
+    ui.dirty = true;
+    settings_hint(TR("还原未完成，请重试", "Reset incomplete. Retry", "초기화 실패", "初期化失敗"));
+    lv_vendor_disp_unlock();
+}
+
 void a100_ui_message(uint32_t type, const uint8_t *data, int len)
 {
     lv_vendor_disp_lock();
+    if (reset_in_progress) {
+        lv_vendor_disp_unlock();
+        return;
+    }
     if (type == AI_UI_DISP_A100_ROLES && data && len == sizeof(roles)) {
         uint8_t previous = roles.current;
         uint32_t previous_revision = roles.revision;
@@ -1529,6 +1738,7 @@ void a100_ui_message(uint32_t type, const uint8_t *data, int len)
             ui.caption[0] = 0;
         }
         bool entering = !ui.chat;
+        a100_idle_activity();
         ui.chat = data[0];
         if (page() != POWER) {
             if (!ui.chat) {
@@ -1542,7 +1752,9 @@ void a100_ui_message(uint32_t type, const uint8_t *data, int len)
             }
         }
     } else if (type == AI_UI_DISP_NAV_BACK && page() != POWER) {
-        if (ui.chat || (data && len && data[0]) || page() == QUICK) {
+        if (charger.layer) {
+            hide_charger();
+        } else if (ui.chat || (data && len && data[0]) || page() == QUICK) {
             ui.chat = 0;
             ui.depth = 0;
             ui.dirty = true;
@@ -1554,6 +1766,7 @@ void a100_ui_message(uint32_t type, const uint8_t *data, int len)
     } else if (type == AI_UI_DISP_POWER_VALUE && data && len == 2) {
         ui.percent = data[0];
         ui.charge = data[1];
+        charger_update(ui.charge);
         quick_battery();
     } else if (type == AI_UI_DISP_VOLUME_VALUE && data && len == 1 && data[0] <= 100) {
         ui.volume = data[0];
@@ -1576,6 +1789,7 @@ void a100_ui_notify(const char *text)
         return;
     }
     if (strcmp(text, "Power off") == 0) {
+        hide_charger();
         ui.depth = 0;
         push(POWER);
         lv_obj_add_flag(ui.toast, LV_OBJ_FLAG_HIDDEN);
@@ -1598,6 +1812,7 @@ OPERATE_RET a100_ui_init(void)
 {
     guided_wechat_locale_load();
     load_display();
+    load_sleep();
     lv_vendor_disp_lock();
     ui.panel = box(lv_screen_active(), 360, 360, 0, 0);
     lv_obj_add_flag(ui.panel, LV_OBJ_FLAG_CLICKABLE);

@@ -363,7 +363,8 @@ void a100_roles_action(const uint8_t *data, uint32_t len)
 
 void a100_roles_reset(void)
 {
-    __atomic_store_n(&resetting, 1, __ATOMIC_RELEASE);
+    // The SDK reset event can follow an explicit system reset.
+    if (__atomic_exchange_n(&resetting, 1, __ATOMIC_ACQ_REL)) return;
     a100_media_reset();
     if (!kv_lock) return;
     tal_mutex_lock(kv_lock);

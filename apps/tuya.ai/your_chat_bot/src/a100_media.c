@@ -12,6 +12,7 @@
 #include "ai_audio_player.h"
 #include "a100_role_view.h"
 #include "a100_media.h"
+#include "a100_ui.h"
 #include "a100_font_import.h"
 #include "cJSON.h"
 #include <stdio.h>
@@ -39,7 +40,7 @@ typedef struct {
 } asset_t;
 
 static asset_t *assets;
-static MUTEX_HANDLE lock;
+static MUTEX_HANDLE lock, role_io;
 static THREAD_HANDLE downloader, reader;
 static unsigned active = A100_ROLE_NONE;
 static uint32_t last_change, request;
@@ -449,6 +450,7 @@ static bool fetch(int i, uint32_t gen, record_t *h, bool alternate)
             if (!file || tkl_fwrite(h,sizeof(*h),file) != sizeof(*h)) break;
             used -= data-buf;
         }
+        if (used) a100_idle_activity();
         if (total+used > h->size || (used && tkl_fwrite(data,used,file) != (int)used)) break;
         h->checksum = checksum(data,used,h->checksum);
         total += used;
@@ -561,6 +563,22 @@ static bool checkpoint(uint8_t stage)
     return false;
 }
 
+// Called after a100_media_reset. Drain an in-flight download before removing its staging file.
+bool a100_media_purge_roles(void)
+{
+    if (!mounted || !role_io) return false;
+    tal_mutex_lock(role_io);
+    bool ok = true;
+    for (int j = 0; j < ITEMS; ++j) {
+        char path[48];
+        path_for(j,path);
+        if (exists(path) && tkl_fs_remove(path)) ok = false;
+    }
+    if (exists(TEMP) && tkl_fs_remove(TEMP)) ok = false;
+    tal_mutex_unlock(role_io);
+    return ok;
+}
+
 static void download_worker(void *arg)
 {
     // Keep scanning and TLS out of display startup and the power-on sound.
@@ -577,14 +595,14 @@ static void download_worker(void *arg)
         bool reset = stopped;
         tal_mutex_unlock(lock);
         if (reset) {
-            for (int j = 0; j < ITEMS; j++) {
-                char path[48];
-                path_for(j,path);
-                if (exists(path)) tkl_fs_remove(path);
-            }
+            a100_media_purge_roles();
             return;
         }
-        if (i >= 0) process(i,job);
+        if (i >= 0) {
+            tal_mutex_lock(role_io);
+            if (valid(i,job.generation)) process(i,job);
+            tal_mutex_unlock(role_io);
+        }
         if (boot_pending && now() - started >= 10000) {
             boot_pending = false;
             if (tal_kv_del(BOOT_GUARD) == OPRT_OK) PR_NOTICE("A100 media boot stable");
@@ -673,7 +691,7 @@ static void mount_media(void)
     if (!checkpoint(WORKERS)) return;
     mounted = true;
     PR_NOTICE("A100 media mounted");
-    if (tal_mutex_create_init(&lock)) return;
+    if (tal_mutex_create_init(&lock) || tal_mutex_create_init(&role_io)) return;
     assets = tal_psram_malloc(ITEMS * sizeof(*assets));
     if (!assets) return;
     memset(assets,0,ITEMS * sizeof(*assets));

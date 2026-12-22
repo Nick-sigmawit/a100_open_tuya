@@ -23,13 +23,13 @@ static TIMER_ID         sg_battery_timer_id  = NULL;
 static uint8_t          sg_battery_percentage = 50;
 static volatile bool    sg_is_charging       = false;
 
-static void __battery_refresh(void)
+static void __battery_refresh(bool sample_battery)
 {
     uint8_t         pct = 0;
     TDL_CHG_STATE_E st;
     int percent = -1, charge = -1;
 
-    if (OPRT_OK == tdl_power_battery_get_percent(sg_pwr, &pct)) {
+    if (sample_battery && OPRT_OK == tdl_power_battery_get_percent(sg_pwr, &pct)) {
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
         // Require repeated readings for small fluctuations on the steep part of the curve.
         static int previous = -1;
@@ -50,6 +50,12 @@ static void __battery_refresh(void)
         sg_is_charging = (TDL_CHG_CHARGING == st);
         charge = st;
     }
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    // Only transitions need an extra update. Keep pending DP retries at the ADC cadence.
+    static int last_charge = -1;
+    if (!sample_battery && (charge < 0 || charge == last_charge)) return;
+    if (charge >= 0) last_charge = charge;
+#endif
     app_dp_power_update(percent, charge);
 }
 
@@ -57,16 +63,22 @@ static void __battery_refresh(void)
 // ADC and debounce sleep, and publishing can block. Keep all three off the timer/IRQ path.
 static void a100_power_task(void *arg)
 {
+    enum { CHARGER_POLL_MS = 100, BATTERY_POLL_MS = 2000 };
     tal_system_sleep(100);
+    uint32_t last_adc = (uint32_t)tal_system_get_millisecond() - BATTERY_POLL_MS;
     for (;;) {
-        __battery_refresh();
-        tal_system_sleep(2000);
+        uint32_t now = tal_system_get_millisecond();
+        bool sample_battery = now - last_adc >= BATTERY_POLL_MS;
+        if (sample_battery) last_adc = now;
+        __battery_refresh(sample_battery);
+        uint32_t elapsed = (uint32_t)tal_system_get_millisecond() - now;
+        tal_system_sleep(elapsed < CHARGER_POLL_MS ? CHARGER_POLL_MS - elapsed : 1);
     }
 }
 #else
 static void __battery_timer_cb(TIMER_ID timer_id, void *arg)
 {
-    __battery_refresh();
+    __battery_refresh(true);
 }
 
 static void __charge_evt_cb(TDL_CHG_STATE_E state, void *arg)

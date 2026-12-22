@@ -51,3 +51,6 @@ extern const a100_art_t art_bat_level_3_alpha;
 extern const a100_art_t art_bat_level_4_alpha;
 extern const a100_art_t art_bat_level_5_alpha;
 extern const a100_art_t art_bat_charging_alpha;
+extern const a100_art_t art_charging_icon;
+extern const a100_art_t art_charging_full;
+extern const a100_art_t art_cheer_light;

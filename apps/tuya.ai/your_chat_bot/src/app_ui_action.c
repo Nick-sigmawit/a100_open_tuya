@@ -75,7 +75,16 @@ static void __app_ui_action_handle(AI_UI_ACTION_E action, uint8_t *data, uint32_
         a100_roles_action(data, len);
         break;
     case AI_UI_ACT_A100_SLEEP:
-        a100_finish_shutdown();
+        if (!len) {
+            a100_finish_shutdown();
+        } else if (data && len == sizeof(uint32_t)) {
+            uint32_t generation;
+            memcpy(&generation, data, sizeof(generation));
+            a100_auto_sleep(generation);
+        }
+        break;
+    case AI_UI_ACT_A100_SYSTEM_RESET:
+        a100_system_reset();
         break;
     case AI_UI_ACT_A100_UNBIND:
         a100_clear_pairing();

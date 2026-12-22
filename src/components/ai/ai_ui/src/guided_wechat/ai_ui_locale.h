@@ -10,6 +10,7 @@
 
 unsigned ai_ui_locale_index(void);
 void ai_ui_locale_set_index(unsigned index);
+#define AI_UI_LOCALE_KEY "guided_wechat_lang"
 bool ai_ui_locale_load(void);
 bool ai_ui_locale_is_english(void);
 void ai_ui_locale_set_english(bool english);
