@@ -11,13 +11,36 @@
 #include "guided_wechat_locale.h"
 #include "guided_wechat_state.h"
 #include "a100_ui.h"
+#include "a100_role_view.h"
+#include "a100_media.h"
 
 #include "a100_images.h"
 #include "tdl_display_manage.h"
 #include "netmgr.h"
 #include "tal_wifi.h"
 
-#define TR guided_wechat_tr
+#include "a100_font_data.h"
+
+#include "ai_ui_locale.h"
+
+static lv_font_t *external_font;
+static uint8_t *font_bytes;
+static uint8_t active_language, available_languages = 1, pending_language;
+static int selected_language = -1;
+static bool save_language;
+static lv_obj_t *language_title, *language_exit;
+static bool english(void)
+{
+    return active_language == A100_EN;
+}
+
+static lv_font_t *page_font(void)
+{
+    return external_font ? external_font : ai_ui_get_text_font();
+}
+
+#define TR(zh, en, kr, jp) (active_language == A100_JP ? (jp) : active_language == A100_KR ? (kr) : english() ? (en) : (zh))
+
 #define WHITE 0xffffff
 #define SLATE 0x2b313a
 #define YELLOW 0xf9cd6e
@@ -25,7 +48,7 @@
 typedef enum { HOME, SETTINGS, QUICK, GUIDE, ABOUT,
                ROLE, PLAY, SYSTEM, LANGUAGE, TALK, POWER, CHEER, PICTURES, ANIMATIONS, CHAT_MODE, TIMEOUT, RESET_CONFIRM, NO_NETWORK } page_t;
 static struct {
-    lv_obj_t *panel, *toast, *message, *frame, *volume_bar, *volume_text, *about_ip;
+    lv_obj_t *panel, *toast, *message, *frame, *volume_bar, *volume_text, *about_ip, *about_memory;
     lv_obj_t *wifi_icon, *wifi_text, *battery, *battery_unknown;
     const lv_image_dsc_t *battery_images[7];
     uint8_t percent, charge;
@@ -133,7 +156,7 @@ static lv_obj_t *box(lv_obj_t *parent, int w, int h, int y, uint32_t color)
 static lv_obj_t *label(lv_obj_t *parent, const char *text, int w, int center_y, uint32_t color)
 {
     lv_obj_t *obj = lv_label_create(parent);
-    lv_obj_set_style_text_font(obj, ai_ui_get_text_font(), 0);
+    lv_obj_set_style_text_font(obj, page_font(), 0);
     lv_obj_set_style_text_color(obj, lv_color_hex(color), 0);
     lv_obj_set_style_text_align(obj, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_width(obj, w);
@@ -170,8 +193,8 @@ static void menu(void)
 {
     const a100_art_t *icons[] = {&art_ai_talking_eng_alpha, &art_pic_setting_eng_alpha,
                                  &art_system_setting_eng_alpha, &art_about_setting_eng_alpha};
-    const char *names[] = {TR("角色选择", "Role"), TR("轮播设置", "Auto Play"),
-                           TR("系统", "System"), TR("关于", "About")};
+    const char *names[] = {TR("角色选择", "Role", "친구 선택", "ロール"), TR("轮播设置", "Auto Play", "자동 재생", "自動再生"),
+                           TR("系统", "System", "기기", "システム"), TR("关于", "About", "정보", "情報")};
     for (int i = 0; i < 4; ++i) {
         int x = 56 + i % 2 * 132, y = 80 + i / 2 * 110;
         image_at(icons[i], x, y);
@@ -263,9 +286,9 @@ static void quick_wifi(const guided_wechat_device_state_t *net)
             level = rssi >= -50 ? 5 : rssi >= -60 ? 4 : rssi >= -70 ? 3 : 2;
         }
     }
-    const char *status = level >= 2 ? TR("WiFi已连接", "Wi-Fi Connected") :
-                         level == 1 ? TR("WiFi已断开", "Wi-Fi Disconnected") :
-                                      TR("WiFi未配置", "Wi-Fi Not Configured");
+    const char *status = level >= 2 ? TR("WiFi已连接", "Wi-Fi Connected", "WiFi 연결됨", "Wi-Fi接続済み") :
+                         level == 1 ? TR("WiFi已断开", "Wi-Fi Disconnected", "WiFi 연결 끊김", "Wi-Fi切断") :
+                                      TR("WiFi未配置", "Wi-Fi Not Configured", "WiFi 미설정", "Wi-Fi未設定");
     if (ui.wifi_images[level] && lv_image_get_src(ui.wifi_icon) != ui.wifi_images[level]) {
         lv_image_set_src(ui.wifi_icon, ui.wifi_images[level]);
     }
@@ -302,7 +325,7 @@ static void shortcuts(void)
         lv_obj_t *btn = box(ui.panel, 120, 52, 64, active ? WHITE : SLATE);
         lv_obj_set_style_radius(btn, 32, 0);
         lv_obj_align(btn, LV_ALIGN_TOP_LEFT, 30 + i * 158, 64);
-        label(btn, i ? TR("动画", "Animations") : TR("图片", "Pictures"), 118, 0, active ? 0 : WHITE);
+        label(btn, i ? TR("动画", "Animations", "동화상", "アニメーション") : TR("图片", "Pictures", "사진", "画像"), 118, 0, active ? 0 : WHITE);
     }
     image_at(&art_brightness_down_alpha, 10, 155);
     image_at(&art_brightness_up_alpha, 314, 153);
@@ -349,7 +372,7 @@ static void conversation(void)
 {
     const a100_art_t *first, *second;
     int x = 111, y;
-    bool en = guided_wechat_locale_get() == GUIDED_WECHAT_LANG_EN;
+    bool en = english();
     if (ui.chat == 3) {
         image_at(&art_speak_1, 80, 80);
         first = &art_talk_1;
@@ -358,13 +381,17 @@ static void conversation(void)
         y = 172;
     } else if (ui.chat == 2) {
         image_at(&art_think_bg, 85, 80);
-        image_at(en ? &art_think_text_en_alpha : &art_think_text_cn_alpha, en ? 98 : 126, 260);
+        if (active_language >= A100_KR)
+            label(ui.panel, TR("思考中", "Thinking", "생각하고 있어요", "考え中"), 210, 95, 0x333333);
+        else image_at(en ? &art_think_text_en_alpha : &art_think_text_cn_alpha, en ? 98 : 126, 260);
         first = &art_think_eyes_1;
         second = &art_think_eyes_2;
         y = 149;
     } else {
         image_at(&art_listen_bg, 80, 70);
-        image_at(en ? &art_listen_text_en_alpha : &art_listen_text_cn_alpha, en ? 85 : 90, 230);
+        if (active_language >= A100_KR)
+            label(ui.panel, TR("聆听中", "Listening", "듣고 있어요", "聞き取り中"), 210, 65, 0x333333);
+        else image_at(en ? &art_listen_text_en_alpha : &art_listen_text_cn_alpha, en ? 85 : 90, 230);
         first = &art_listen_eye_1;
         second = &art_listen_eye_2;
         y = 152;
@@ -373,7 +400,7 @@ static void conversation(void)
         lv_obj_t *caption = label(ui.panel, ui.caption, 188, 126, 0x333333);
         ui.subtitle = caption;
         lv_label_set_long_mode(caption, LV_LABEL_LONG_SCROLL_CIRCULAR);
-        lv_obj_set_height(caption, ai_ui_get_text_font()->line_height);
+        lv_obj_set_height(caption, page_font()->line_height);
     }
     frames[0] = unpack(first);
     frames[1] = unpack(second);
@@ -425,7 +452,7 @@ static void play_interval(lv_event_t *event)
 static void play_settings(void)
 {
     lv_color_t green = lv_color_hex(0x00e266);
-    const char *title = TR("轮播设置", "Auto Play");
+    const char *title = TR("轮播设置", "Auto Play", "자동 재생", "自動再生");
     text_at(title, 39, 184);
     lv_obj_t *card = box(ui.panel, 280, 70, 98, SLATE);
     lv_obj_set_style_radius(card, 32, 0);
@@ -444,7 +471,7 @@ static void play_settings(void)
     }
     lv_obj_add_event_cb(toggle, play_toggle, LV_EVENT_VALUE_CHANGED, NULL);
 
-    caption = label(ui.panel, TR("轮播间隔", "Auto Play Interval"), LV_SIZE_CONTENT, 0, WHITE);
+    caption = label(ui.panel, TR("轮播间隔", "Auto Play Interval", "재생 간격", "再生間隔"), LV_SIZE_CONTENT, 0, WHITE);
     lv_obj_align(caption, LV_ALIGN_TOP_LEFT, 56, 186);
     lv_obj_t *value = label(ui.panel, "", LV_SIZE_CONTENT, 0, WHITE);
     lv_label_set_text_fmt(value, "%d", ui.seconds);
@@ -528,19 +555,16 @@ static void option_click(lv_event_t *event)
     }
     unsigned index = (uintptr_t)lv_event_get_user_data(event);
     if (page() == LANGUAGE) {
-        if (index >= 2) {
-            settings_hint(TR("暂仅支持中文和英文", "English and Chinese only"));
-            return;
-        }
-        guided_wechat_locale_set(index == 0 ? GUIDED_WECHAT_LANG_EN : GUIDED_WECHAT_LANG_ZH);
+        if (pending_language || selected_language >= 0 || index >= A100_LANG_COUNT ||
+            !(available_languages & (1u << index))) return;
+        selected_language = (int)index;
         ui.priority = 0;
         lv_obj_add_flag(ui.toast, LV_OBJ_FLAG_HIDDEN);
-        back();
     } else if (page() == CHAT_MODE) {
         uint8_t mode = index;
         ai_ui_notify_action(AI_UI_ACT_VOICE_MODE, &mode, sizeof(mode));
     } else if (page() == TIMEOUT) {
-        settings_hint(TR("自动休眠未启用", "Sleep timer unavailable"));
+        settings_hint(TR("自动休眠未启用", "Sleep timer unavailable", "자동 화면 끄기 사용 안 함", "自動スリープ無効"));
     }
 }
 
@@ -548,19 +572,21 @@ static void option_list(page_t p)
 {
     const a100_art_t *languages[] = {&art_lang_en_text_alpha, &art_lang_cn_text_alpha,
                                      &art_lang_kr_text_alpha, &art_lang_jp_text_alpha};
-    const char *modes[] = {TR("自由对话", "Free mode"), TR("唤醒对话", "Wake-up mode")};
-    const char *times[] = {TR("从不", "Never"), TR("5分钟", "5 Minutes"), TR("10分钟", "10 Minutes"),
-                           TR("30分钟", "30 Minutes"), TR("1小时", "1 Hour"), TR("2小时", "2 Hours"),
-                           TR("3小时", "3 Hours"), TR("6小时", "6 Hours"), TR("12小时", "12 Hours"),
-                           TR("24小时", "24 Hours")};
+    const char *modes[] = {TR("自由对话", "Free mode", "자유 모드", "自由会話"), TR("唤醒对话", "Wake-up mode", "깨우기 모드", "ウェイクアップ")};
+    const char *times[] = {TR("从不", "Never", "사용 안 함", "なし"), TR("5分钟", "5 Minutes", "5분", "5分"), TR("10分钟", "10 Minutes", "10분", "10分"),
+                           TR("30分钟", "30 Minutes", "30분", "30分"), TR("1小时", "1 Hour", "1시간", "1時間"), TR("2小时", "2 Hours", "2시간", "2時間"),
+                           TR("3小时", "3 Hours", "3시간", "3時間"), TR("6小时", "6 Hours", "6시간", "6時間"), TR("12小时", "12 Hours", "12시간", "12時間"),
+                           TR("24小时", "24 Hours", "24시간", "24時間")};
     unsigned count = p == LANGUAGE ? sizeof(languages) / sizeof(languages[0]) :
                      p == CHAT_MODE ? sizeof(modes) / sizeof(modes[0]) : sizeof(times) / sizeof(times[0]);
-    text_at(p == LANGUAGE ? TR("语言", "Language") : p == CHAT_MODE ? TR("AI模式", "AI mode") :
-            TR("自动休眠", "Screen Timeout"), 39, 212);
+    lv_obj_t *title = text_at(p == LANGUAGE ? TR("语言", "Language", "언어", "言語") : p == CHAT_MODE ? TR("AI模式", "AI mode", "AI 모드", "AIモード") :
+            TR("自动休眠", "Screen Timeout", "자동 화면 끄기", "自動スリープ"), 39, 212);
     lv_obj_t *list = settings_list();
-    unsigned language = guided_wechat_locale_get() == GUIDED_WECHAT_LANG_EN ? 0 : 1;
+    if (p == LANGUAGE) language_title = title;
+    unsigned row = 0;
     for (unsigned i = 0; i < count; ++i) {
-        lv_obj_t *card = box(list, 280, 70, i * 80, SLATE);
+        if (p == LANGUAGE && !(available_languages & (1u << i))) continue;
+        lv_obj_t *card = box(list, 280, 70, row++ * 80, SLATE);
         lv_obj_set_style_radius(card, 32, 0);
         lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(card, option_click, LV_EVENT_SHORT_CLICKED, (void *)(uintptr_t)i);
@@ -575,7 +601,7 @@ static void option_list(page_t p)
             lv_obj_t *name = label(card, p == TIMEOUT ? times[i] : modes[i], LV_SIZE_CONTENT, 0, WHITE);
             lv_obj_align(name, LV_ALIGN_LEFT_MID, p == TIMEOUT ? 20 : 16, 0);
         }
-        if ((p == LANGUAGE && i == language) || (p == TIMEOUT && i == 0) ||
+        if ((p == LANGUAGE && i == active_language) || (p == TIMEOUT && i == 0) ||
             (p == CHAT_MODE && i == ui.voice_mode)) {
             const lv_image_dsc_t *img = unpack(&art_selected_alpha);
             if (img) {
@@ -590,12 +616,12 @@ static void option_list(page_t p)
 static void reset_confirmation(void)
 {
     const int y = 228;
-    label(ui.panel, TR("确定要还原所有数据？", "Are you sure to reset all data?"), 300, -22, WHITE);
+    label(ui.panel, TR("确定要还原所有数据？", "Are you sure to reset all data?", "모든 데이터를 초기화할까요?", "すべてのデータを初期化しますか？"), 300, -22, WHITE);
     for (unsigned i = 0; i < 2; ++i) {
         lv_obj_t *btn = box(ui.panel, 120, 52, y, i ? 0xbbbbbb : 0xff0000);
         lv_obj_align(btn, LV_ALIGN_TOP_LEFT, 50 + 138 * i, y);
         lv_obj_set_style_radius(btn, 32, 0);
-        const char *title = i ? TR("取消", "Cancel") : TR("确认", "Confirm");
+        const char *title = i ? TR("取消", "Cancel", "취소", "キャンセル") : TR("确认", "Confirm", "확인", "確認");
         lv_obj_t *caption = label(btn, title, 98, 0, WHITE);
         lv_obj_set_style_transform_pivot_x(caption, LV_PCT(50), 0);
         lv_obj_set_style_transform_pivot_y(caption, LV_PCT(50), 0);
@@ -605,19 +631,19 @@ static void reset_confirmation(void)
 
 static void system_settings(void)
 {
-    text_at(TR("系统设置", "System Setting"), 39, 184);
+    text_at(TR("系统设置", "System Setting", "기기 설정", "システム設定"), 39, 184);
     lv_obj_t *list = settings_list();
     const struct {
         const char *title;
         const a100_art_t *icon;
     } items[] = {
-        [SYS_LANGUAGE]   = {TR("语言", "Language"), &art_lang_setting_icon_alpha},
-        [SYS_PICTURES]   = {TR("图片管理", "Manage Pictures"), &art_pic_manage_icon_alpha},
-        [SYS_ANIMATIONS] = {TR("动画管理", "Manage Animations"), &art_ani_manage_icon_alpha},
-        [SYS_AI]         = {TR("AI模式", "AI mode"), &art_ai_mode_icon_alpha},
-        [SYS_CHEER]      = {TR("应援灯", "Cheering Light"), &art_power_off_icon_alpha},
-        [SYS_SLEEP]      = {TR("自动休眠", "Screen Timeout"), &art_power_off_icon_alpha},
-        [SYS_RESET]      = {TR("还原", "Factory Reset"), &art_reset_icon_alpha},
+        [SYS_LANGUAGE]   = {TR("语言", "Language", "언어", "言語"), &art_lang_setting_icon_alpha},
+        [SYS_PICTURES]   = {TR("图片管理", "Manage Pictures", "사진 관리", "画像管理"), &art_pic_manage_icon_alpha},
+        [SYS_ANIMATIONS] = {TR("动画管理", "Manage Animations", "동화상 관리", "アニメーション管理"), &art_ani_manage_icon_alpha},
+        [SYS_AI]         = {TR("AI模式", "AI mode", "AI 모드", "AIモード"), &art_ai_mode_icon_alpha},
+        [SYS_CHEER]      = {TR("应援灯", "Cheering Light", "조명", "応援ライト"), &art_power_off_icon_alpha},
+        [SYS_SLEEP]      = {TR("自动休眠", "Screen Timeout", "자동 화면 끄기", "自動スリープ"), &art_power_off_icon_alpha},
+        [SYS_RESET]      = {TR("还原", "Factory Reset", "초기화", "初期化"), &art_reset_icon_alpha},
     };
     for (unsigned i = 0; i < sizeof(items) / sizeof(items[0]); ++i) {
         lv_obj_t *card = box(list, 280, 70, 10 + i * 80, SLATE);
@@ -658,22 +684,40 @@ static void cheer_refresh(void)
     lv_obj_set_style_bg_color(ui.panel, lv_color_mix(color, lv_color_black(), level), 0);
 }
 
+static a100_album_state_t album;
+
+static void refresh_about_memory(void)
+{
+    uint64_t available, total;
+    if (!ui.about_memory || !a100_capacity_take(&available, &total)) return;
+    const uint64_t mb = 1024U * 1024U;
+    if (!total || available > total) return;
+    unsigned hundredths = (unsigned)((available * 100 + mb / 2) / mb);
+    char value[40];
+    snprintf(value, sizeof(value), "%u.%02u MB/%u MB", hundredths / 100,
+             hundredths % 100, (unsigned)(total / mb));
+    lv_label_set_text(ui.about_memory, value);
+}
+
 static void about(void)
 {
-    text_at(TR("关于", "About"), 39, 184);
+    text_at(TR("关于", "About", "정보", "情報"), 39, 184);
     lv_obj_t *list = settings_list();
-    // Memory refers to album storage. The album index is not mounted yet.
+    char counts[2][16];
+    const char memory[] = "--";
+    for (unsigned i = 0; i < 2; ++i)
+        snprintf(counts[i], sizeof(counts[i]), "%u", album.count[i]);
     const struct {
         const char *title;
         const char *value;
     } fields[] = {
-        {TR("产品名称", "Product Name"), "POKI"},
-        {TR("型号", "Model Name"), "A100"},
-        {TR("固件版本", "Firmware Version"), "V" PROJECT_VERSION},
-        {TR("内存", "Memory"), "--"},
-        {TR("图片总数", "Pictures Total"), "--"},
-        {TR("动画总数", "Animations Total"), "--"},
-        {TR("IP地址", "IP Address"), NULL},
+        {TR("产品名称", "Product Name", "기기명", "製品名"), "POKI"},
+        {TR("型号", "Model Name", "모델명", "型番"), "A100"},
+        {TR("固件版本", "Firmware Version", "버전", "ファームウェア"), "V" PROJECT_VERSION},
+        {TR("内存", "Memory", "메모리", "メモリ"), memory},
+        {TR("图片总数", "Pictures Total", "사진 (개)", "画像数"), counts[0]},
+        {TR("动画总数", "Animations Total", "동화상 (개)", "アニメーション数"), counts[1]},
+        {TR("IP地址", "IP Address", "IP 주소", "IPアドレス"), NULL},
     };
     for (unsigned i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
         lv_obj_t *card = box(list, 280, 80, i * 90, SLATE);
@@ -684,27 +728,393 @@ static void about(void)
         lv_obj_t *value = label(card, fields[i].value ? fields[i].value : "No WiFi", 240, 0, 0x9c9c9c);
         lv_obj_set_style_text_align(value, LV_TEXT_ALIGN_LEFT, 0);
         lv_obj_align(value, LV_ALIGN_TOP_LEFT, 20, 40);
-        if (!fields[i].value) {
+        if (fields[i].value == memory) {
+            ui.about_memory = value;
+            a100_capacity_request();
+        } else if (!fields[i].value) {
             ui.about_ip = value;
         }
     }
     refresh_about_ip();
 }
 
-static void draw(void)
+// The preview is local. A swipe never changes the active cloud role.
+static a100_role_view_t roles = {.current = A100_ROLE_NONE};
+static uint8_t preview = A100_ROLE_NONE;
+static uint32_t role_feedback_at;
+
+static bool role_present(uint8_t slot)
 {
-    page_t p = page();
-    ui.dirty = ui.pressed = false;
+    return slot < A100_ROLE_COUNT && (roles.occupied & (1u << slot));
+}
+
+static void browse_role(int step)
+{
+    if (roles.status == ROLE_SWITCHING || !roles.occupied) return;
+    int slot = role_present(preview) ? preview : step > 0 ? -1 : A100_ROLE_COUNT;
+    for (int i = 0; i < A100_ROLE_COUNT; ++i) {
+        slot = (slot + step + A100_ROLE_COUNT) % A100_ROLE_COUNT;
+        if (role_present(slot)) {
+            preview = slot;
+            ui.dirty = true;
+            return;
+        }
+    }
+}
+
+static void focus_role(void)
+{
+    preview = roles.current;
+    if (!role_present(preview)) browse_role(1);
+}
+
+static a100_media_t *role_image;
+static lv_image_dsc_t role_descriptor;
+static lv_obj_t *role_widget, *role_placeholder;
+static uint32_t next_frame;
+static bool panda_visible;
+
+static void release_role_image(void)
+{
+    if (role_image) {
+        lv_image_cache_drop(&role_descriptor);
+        a100_media_free(role_image);
+        role_image = NULL;
+    }
+    role_widget = NULL;
+}
+
+#include "a100_chat_hints.h"
+
+static bool media_pending;
+
+static void clear_panel(void);
+
+static unsigned album_pos[2];
+static uint32_t shown_id, selected_id, deleting_id, shown_at, prefetched_id;
+static uint32_t delete_press_id;
+static lv_obj_t *album_controls;
+
+static bool manager(void)
+{
+    return page() == PICTURES || page() == ANIMATIONS;
+}
+
+static bool gallery(void)
+{
+    return manager() || page() == HOME;
+}
+
+static bool animated_group(void)
+{
+    return page() == ANIMATIONS || (page() == HOME && ui.animation);
+}
+
+static void album_select(int step)
+{
+    bool gif = animated_group();
+    unsigned count = album.count[gif];
+    unsigned *pos = &album_pos[gif];
+    if (*pos >= count) *pos = count ? count - 1 : 0;
+    if (count && step) *pos = (*pos + count + step) % count;
+    selected_id = count ? a100_album_at(gif, *pos) : 0;
+    delete_press_id = 0;
+    if (album_controls) lv_obj_add_flag(album_controls, LV_OBJ_FLAG_HIDDEN);
+    if (!selected_id) {
+        a100_media_request(-1, -1);
+        clear_panel();
+        shown_id = 0;
+        if (page() == HOME) {
+            lv_obj_set_style_bg_color(ui.panel, lv_color_hex(YELLOW), 0);
+            image_at(&art_no_pic_icon, 108, 137);
+        } else {
+            label(ui.panel, gif ? TR("暂无动画", "No animations", "동화상 없음", "アニメーションなし") : TR("暂无图片", "No pictures", "사진 없음", "画像なし"),
+                  240, 0, WHITE);
+        }
+        return;
+    }
+    media_pending = true;
+    if (selected_id != prefetched_id) a100_media_request(selected_id, MEDIA_HOME);
+    prefetched_id = 0;
+}
+
+static lv_obj_t *album_badge(int width, int height, int y, uint32_t color)
+{
+    lv_obj_t *item = box(ui.panel, width, height, y, color);
+    lv_obj_set_style_bg_opa(item, LV_OPA_80, 0);
+    lv_obj_set_style_radius(item, 18, 0);
+    return item;
+}
+
+enum { ACTION_Y = 253, ACTION_H = 46, ACTION_W = 100, ACTION_GAP = 12,
+       DELETE_X = 180 - ACTION_W - ACTION_GAP / 2, CANCEL_X = 180 + ACTION_GAP / 2 };
+
+static bool in_album_button(int left, int x, int y)
+{
+    return x >= left && x < left + ACTION_W && y >= ACTION_Y && y < ACTION_Y + ACTION_H;
+}
+
+static void album_actions(void)
+{
+    char position[32];
+    bool gif = animated_group();
+    snprintf(position, sizeof(position), "%u / %u", album_pos[gif] + 1, album.count[gif]);
+    label(album_badge(112, 36, 25, 0x141414), position, 106, 0, WHITE);
+    album_controls = box(ui.panel, ACTION_W * 2 + ACTION_GAP, ACTION_H, ACTION_Y, 0);
+    lv_obj_set_style_bg_opa(album_controls, LV_OPA_TRANSP, 0);
+    for (int i = 0; i < 2; ++i) {
+        lv_obj_t *btn = box(album_controls, ACTION_W, ACTION_H, 0, i ? 0xbbbbbb : 0xff0000);
+        lv_obj_align(btn, LV_ALIGN_TOP_LEFT, i * (ACTION_W + ACTION_GAP), 0);
+        label(btn, i ? TR("取消", "Cancel", "취소", "キャンセル") : TR("删除", "Delete", "삭제", "削除"), ACTION_W - 4, 0, WHITE);
+    }
+}
+
+static void album_tap(int x, int y)
+{
+    if (!album_controls || media_pending || deleting_id) return;
+    if (in_album_button(CANCEL_X, x, y)) {
+        back();
+        return;
+    }
+    if (delete_press_id && delete_press_id == shown_id && shown_id == selected_id &&
+        !media_pending && !deleting_id && in_album_button(DELETE_X, x, y)) {
+        if (a100_album_delete(shown_id)) deleting_id = shown_id;
+        else settings_hint(TR("删除失败", "Delete failed", "삭제 실패", "削除失敗"));
+    }
+}
+
+static void album_poll(void)
+{
+    a100_album_state_t fresh = a100_album_state();
+    if (fresh.revision != album.revision) {
+        bool changed = gallery() && (fresh.count[animated_group()] != album.count[animated_group()] ||
+                                     (deleting_id && fresh.removed == deleting_id && !fresh.failed));
+        bool appended = fresh.latest && fresh.latest != album.latest;
+        album = fresh;
+        if (deleting_id && fresh.removed == deleting_id) {
+            deleting_id = 0;
+            if (fresh.failed && manager()) {
+                settings_hint(TR("删除失败", "Delete failed", "삭제 실패", "削除失敗"));
+                ui.dirty = true;
+            }
+        }
+        if (page() == ABOUT) ui.dirty = true;
+        if (changed && !ui.dirty) {
+            if (page() == HOME && appended && (fresh.latest & 1) == ui.animation)
+                album_pos[ui.animation] = fresh.count[ui.animation] - 1;
+            album_select(0);
+        }
+    }
+    if (page() != HOME || ui.dirty || media_pending || !ui.autoplay || album.count[ui.animation] < 2)
+        return;
+    // Decode one frame ahead. The timer controls presentation, not the start of Flash I/O.
+    if (!prefetched_id && role_image) {
+        unsigned next = (album_pos[ui.animation] + 1) % album.count[ui.animation];
+        prefetched_id = a100_album_at(ui.animation, next);
+        if (prefetched_id) a100_media_request(prefetched_id, MEDIA_HOME);
+    }
+    if (!ui.pressed && lv_tick_elaps(shown_at) >= ui.seconds * 1000u) album_select(1);
+}
+
+
+static void clear_panel(void)
+{
+    media_pending = false;
+    prefetched_id = 0;
+    album_controls = NULL;
+    delete_press_id = 0;
     ui.subtitle = NULL;
+    language_title = language_exit = NULL;
     ui.battery = ui.battery_unknown = NULL;
     ui.wifi_icon = ui.wifi_text = NULL;
-    ui.frame = ui.volume_bar = ui.volume_text = ui.about_ip = NULL;
+    ui.frame = ui.volume_bar = ui.volume_text = ui.about_ip = ui.about_memory = NULL;
     lv_obj_clean(ui.panel);
+    role_placeholder = NULL;
+    panda_visible = false;
+    release_role_image();
     while (used) {
         lv_image_dsc_t *img = &images[--used];
         lv_image_cache_drop(img);
         tal_psram_free((void *)img->data);
     }
+}
+
+static void request_chat(void)
+{
+    media_pending = true;
+    int kind = ui.chat == 3 ? MEDIA_SPEAK : ui.chat == 2 ? MEDIA_THINK : MEDIA_LISTEN;
+    a100_media_request(role_present(roles.current) ? (int)roles.current : -1, kind);
+}
+
+static void chat_hint(void)
+{
+    if (ui.chat != 1 && ui.chat != 2) return;
+    bool en = english();
+    if (active_language >= A100_KR) {
+        const char *message = ui.chat == 1 ? TR("聆听中", "Listening", "듣고 있어요", "聞き取り中") : TR("思考中", "Thinking", "생각하고 있어요", "考え中");
+        lv_obj_t *caption = label(ui.panel, message, 220, 0, WHITE);
+        lv_obj_align(caption, LV_ALIGN_BOTTOM_MID, 0, -20);
+        return;
+    }
+    lv_obj_t *hint = lv_image_create(ui.panel);
+    lv_image_set_src(hint, ui.chat == 1 ? (en ? &hint_listen_text_en : &hint_listen_text_cn)
+                                        : (en ? &hint_think_text_en : &hint_think_text_cn));
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -20);
+}
+
+static void update_role_image(void)
+{
+    if (page() != ROLE && page() != TALK && !gallery()) return;
+    bool missing = false;
+    a100_media_t *image = prefetched_id ? NULL : a100_media_take(&missing);
+    // Keep the previous scene live until a complete first frame or a confirmed miss.
+    if (!image && missing && media_pending) {
+        media_pending = false;
+        if (gallery()) {
+            clear_panel();
+            shown_id = selected_id;
+            shown_at = lv_tick_get();
+            lv_obj_set_style_bg_color(ui.panel, lv_color_hex(0), 0);
+            label(ui.panel, TR("加载失败", "Load failed", "불러오기 실패", "ロード失敗"), 240, 0, WHITE);
+            if (manager()) album_actions();
+        } else if (page() == TALK) {
+            clear_panel();
+            panda_visible = true;
+            conversation();
+        } else if (role_placeholder) {
+            if (role_widget) lv_obj_delete(role_widget);
+            release_role_image();
+            lv_obj_remove_flag(role_placeholder, LV_OBJ_FLAG_HIDDEN);
+        }
+        return;
+    }
+    if (image) {
+        media_pending = false;
+        if (gallery()) {
+            clear_panel();
+            shown_id = selected_id;
+            shown_at = lv_tick_get();
+            lv_obj_set_style_bg_color(ui.panel, lv_color_hex(0), 0);
+            if (manager()) album_actions();
+        } else if (page() == TALK) {
+            clear_panel();
+            chat_hint();
+        } else {
+            if (role_widget) lv_obj_delete(role_widget);
+            release_role_image();
+            if (role_placeholder) lv_obj_add_flag(role_placeholder, LV_OBJ_FLAG_HIDDEN);
+        }
+        role_image = image;
+        role_descriptor = (lv_image_dsc_t){
+            .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_ARGB8888,
+                       .w = image->width, .h = image->height, .stride = image->width * 4},
+            .data = (const uint8_t *)image->pixels, .data_size = image->width * image->height * 4,
+        };
+        role_widget = lv_image_create(ui.panel);
+        lv_image_set_src(role_widget, &role_descriptor);
+        unsigned shorter = image->width < image->height ? image->width : image->height;
+        // Center-crop both the role preview and chat without stretching.
+        unsigned scale = (360u * 256 + shorter - 1) / shorter;
+        lv_image_set_scale(role_widget, scale);
+        lv_obj_center(role_widget);
+        lv_obj_remove_flag(role_widget, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_move_to_index(role_widget, 0);
+        next_frame = lv_tick_get() + 100;
+    } else if (role_image && role_image->animation && (int32_t)(lv_tick_get() - next_frame) >= 0) {
+        int delay = a100_media_next(role_image);
+        next_frame = lv_tick_get() + (delay > 0 ? delay : 1000);
+        lv_image_cache_drop(&role_descriptor);
+        lv_obj_invalidate(role_widget);
+    }
+}
+
+enum { ROLE_BUTTON_W = 124, ROLE_BUTTON_H = 46, ROLE_BUTTON_Y = 268 };
+static bool role_tap_candidate;
+
+static bool inside_role_button(int x, int y)
+{
+    return x >= 180 - ROLE_BUTTON_W / 2 && x < 180 + ROLE_BUTTON_W / 2 &&
+           y >= ROLE_BUTTON_Y && y < ROLE_BUTTON_Y + ROLE_BUTTON_H;
+}
+
+static void role_picker(void)
+{
+    const char *status = NULL;
+    switch (roles.status) {
+    case ROLE_SWITCHING: status = TR("切换中", "Switching...", "변경...", "切替中..."); break;
+    case ROLE_SUCCESS: status = TR("切换成功", "Switched", "변경 완료", "切替完了"); break;
+    case ROLE_FAILED: status = TR("切换失败", "Switch failed", "변경 실패", "切替失敗"); break;
+    case ROLE_OFFLINE: status = TR("未联网", "Offline", "오프라인", "オフライン"); break;
+    case ROLE_CHAT: status = TR("请先退出对话", "Exit chat first", "먼저 대화를 끝내세요", "会話を終了してください"); break;
+    case ROLE_SAVING: status = TR("保存中", "Saving...", "저장...", "保存中"); break;
+    case ROLE_SYNCING: status = TR("同步中", "Sync pending", "동기화 대기", "同期中"); break;
+    default: break;
+    }
+    if (status) {
+        lv_obj_t *notice = box(ui.panel, 200, 40, 54, 0x161616);
+        lv_obj_set_style_bg_opa(notice, LV_OPA_80, 0);
+        lv_obj_set_style_radius(notice, 16, 0);
+        label(notice, status, 192, 0, roles.status == ROLE_SUCCESS ? 0x47d5a0 : WHITE);
+    }
+    if (!role_present(preview)) {
+        label(ui.panel, TR("暂无角色", "No roles", "친구 없음", "ロールなし"), 220, 0, 0xaaaaaa);
+        text_at(TR("退出", "Exit", "나가기", "終了"), 332, 132);
+        return;
+    }
+
+    a100_media_request(preview, MEDIA_PREVIEW);
+    role_placeholder = label(ui.panel, TR("暂无图片", "No image", "사진 없음", "画像なし"), 190, 0, 0x9c9c9c);
+    lv_obj_add_flag(role_placeholder, LV_OBJ_FLAG_HIDDEN);
+    media_pending = true;
+    bool current = preview == roles.current;
+    bool busy = roles.status == ROLE_SWITCHING;
+    lv_obj_t *button = box(ui.panel, ROLE_BUTTON_W, ROLE_BUTTON_H, ROLE_BUTTON_Y, current || busy ? 0x2a2a2a : 0x62c1ff);
+    lv_obj_set_style_bg_opa(button, LV_OPA_70, 0);
+    lv_obj_set_style_radius(button, 16, 0);
+    label(button, busy ? TR("切换中", "Switching...", "변경...", "切替中...") :
+          current ? TR("当前", "Current", "현재", "現在") : TR("确认", "Confirm", "확인", "確認"), ROLE_BUTTON_W - 8, 0, current ? 0x9c9c9c : WHITE);
+}
+
+static void role_tap(int x, int y)
+{
+    if (!roles.occupied) {
+        if (y >= 306) back();
+        return;
+    }
+    if (roles.status == ROLE_SWITCHING) return;
+    if (!media_pending && inside_role_button(x, y) && role_present(preview)) {
+        if (preview == roles.current) {
+            back();
+            return;
+        }
+        a100_role_pick_t pick = {.revision = roles.revision, .slot = preview};
+        ai_ui_notify_action(AI_UI_ACT_A100_ROLE, (uint8_t *)&pick, sizeof(pick));
+        roles.status = ROLE_SWITCHING;
+        role_feedback_at = lv_tick_get();
+        ui.dirty = true;
+    }
+}
+
+static void draw(void)
+{
+    page_t p = page();
+    ui.dirty = ui.pressed = false;
+    static page_t previous_page;
+    bool same_page = previous_page == p;
+    previous_page = p;
+    if (same_page && p == ROLE && role_image && role_present(preview)) {
+        // Child zero is the current full-screen image. Replace only the controls.
+        while (lv_obj_get_child_count(ui.panel) > 1)
+            lv_obj_delete(lv_obj_get_child(ui.panel, -1));
+        role_picker();
+        return;
+    }
+    if (same_page && p == TALK) {
+        request_chat();
+        return;
+    }
+    clear_panel();
+    a100_media_request(-1, -1);
     PR_NOTICE("A100 UI page=%d chat=%d", p, ui.chat);
     uint32_t bg = p == HOME ? YELLOW : (p == TALK || p == GUIDE || p == NO_NETWORK) ? WHITE : 0;
     lv_obj_set_style_bg_color(ui.panel, lv_color_hex(bg), 0);
@@ -714,7 +1124,7 @@ static void draw(void)
         return;
     case PICTURES:
     case ANIMATIONS:
-        label(ui.panel, TR("没有图片", "No pictures"), 240, 0, WHITE);
+        album_select(0);
         return;
     case NO_NETWORK:
         image_at(&art_wifi_dis_large, 127, 127);
@@ -723,21 +1133,21 @@ static void draw(void)
         reset_confirmation();
         return;
     case HOME:
-        image_at(&art_no_pic_icon, 108, 137);
+        album_select(0);
         return;
     case TALK:
-        conversation();
+        request_chat();
         return;
     case SETTINGS:
-        text_at(TR("设置", "Settings"), 39, 184);
+        text_at(TR("设置", "Settings", "설정", "設定"), 39, 184);
         menu();
         break;
     case QUICK:
         shortcuts();
         return;
     case ROLE:
-        label(ui.panel, TR("无图像", "No Image"), 200, 0, 0x9c9c9c);
-        break;
+        role_picker();
+        return;
     case PLAY:
         play_settings();
         break;
@@ -756,9 +1166,9 @@ static void draw(void)
         about();
         break;
     case GUIDE: {
-        const char *url = TR("https://tuyaopen.ai/zh/docs/quick-start/device-network-configuration#add-device",
-                             "https://tuyaopen.ai/docs/quick-start/device-network-configuration");
-        label(ui.panel, TR("扫码查看配网教程", "Scan for guide"), 220, -123, 0);
+        const char *url = active_language == A100_CN ? "https://tuyaopen.ai/zh/docs/quick-start/device-network-configuration#add-device" :
+                             "https://tuyaopen.ai/docs/quick-start/device-network-configuration";
+        label(ui.panel, TR("扫码查看配网教程", "Scan for guide", "QR 안내", "QRコードをスキャン"), 220, -123, 0);
         lv_obj_t *qr = lv_qrcode_create(ui.panel);
         lv_qrcode_set_size(qr, 166);
         lv_qrcode_set_dark_color(qr, lv_color_black());
@@ -769,7 +1179,8 @@ static void draw(void)
         break;
     }
     }
-    lv_obj_t *exit_label = text_at(TR("退出", "Exit"), 332, 132);
+    lv_obj_t *exit_label = text_at(TR("退出", "Exit", "나가기", "終了"), 332, 132);
+    if (p == LANGUAGE) language_exit = exit_label;
     if (p == GUIDE) {
         lv_obj_set_style_text_color(exit_label, lv_color_black(), 0);
     }
@@ -802,9 +1213,14 @@ static void tap(int x, int y)
             if (x >= 188 && x < 308) {
                 back();
             } else if (x >= 50 && x < 170) {
-                settings_hint(TR("还原功能未启用", "Reset unavailable"));
+                settings_hint(TR("还原功能未启用", "Reset unavailable", "초기화 사용 안 함", "初期化無効"));
             }
         }
+    } else if (manager()) {
+        if (y >= 315) back();
+        else album_tap(x, y);
+    } else if (p == ROLE) {
+        role_tap(x, y);
     } else if (y >= 306 && ui.depth) {
         back();
     } else if (p == SETTINGS) {
@@ -812,6 +1228,10 @@ static void tap(int x, int y)
         if (x >= 56 && x < 304 && (x < 172 || x >= 188) &&
             ((y >= 80 && y < 170) || (y >= 190 && y < 280))) {
             push(items[(y >= 190) * 2 + (x >= 188)]);
+            if (page() == ROLE) {
+                focus_role();
+                ai_ui_notify_action(AI_UI_ACT_A100_ROLE, NULL, 0);
+            }
         }
     }
 }
@@ -819,13 +1239,17 @@ static void tap(int x, int y)
 static void touch(lv_event_t *event)
 {
     lv_indev_t *input = lv_indev_active();
-    if (!input || ui.dirty || page() == POWER || ui.priority >= 2) {
+    if (!input || ui.dirty || (pending_language && page() == LANGUAGE) || page() == POWER || ui.priority >= 2) {
         ui.pressed = false;
         return;
     }
     lv_point_t point;
     lv_indev_get_point(input, &point);
     if (lv_event_get_code(event) == LV_EVENT_PRESSED) {
+        // Only a tap that began on the same visible item can delete it.
+        delete_press_id = manager() && album_controls && !media_pending && !deleting_id &&
+                          in_album_button(DELETE_X, point.x, point.y) ? shown_id : 0;
+        role_tap_candidate = inside_role_button(point.x, point.y);
         ui.origin = point;
         ui.pressed = true;
         return;
@@ -833,8 +1257,28 @@ static void touch(lv_event_t *event)
     if (!ui.pressed) {
         return;
     }
-    ui.pressed = false;
     int dx = point.x - ui.origin.x, dy = point.y - ui.origin.y;
+    if (delete_press_id && (abs(dx) > 8 || abs(dy) > 8 || !in_album_button(DELETE_X, point.x, point.y)))
+        delete_press_id = 0;
+    if (page() == ROLE && (abs(dx) > 8 || abs(dy) > 8 || !inside_role_button(point.x, point.y))) {
+        // A drag that returns to the button must not become a confirmation.
+        role_tap_candidate = false;
+    }
+    if (lv_event_get_code(event) == LV_EVENT_PRESSING) return;
+    ui.pressed = false;
+    if (gallery() && abs(dx) >= 48 && abs(dx) > abs(dy)) {
+        if (!deleting_id && album.count[animated_group()] > 1)
+            album_select(dx < 0 ? 1 : -1);
+        return;
+    }
+    if (page() == ROLE && dy <= -32 && -dy > abs(dx)) {
+        back();
+        return;
+    }
+    if (page() == ROLE && abs(dx) >= 48 && abs(dx) > abs(dy)) {
+        browse_role(dx < 0 ? 1 : -1);
+        return;
+    }
     if (page() == CHEER) {
         unsigned count = sizeof(cheer_colors) / sizeof(cheer_colors[0]);
         if (abs(dx) >= 48 && abs(dx) > abs(dy)) {
@@ -862,7 +1306,7 @@ static void touch(lv_event_t *event)
             push(QUICK);
         }
     } else if (abs(dx) <= 12 && abs(dy) <= 12) {
-        tap(point.x, point.y);
+        if (page() != ROLE || !roles.occupied || role_tap_candidate) tap(point.x, point.y);
     }
 }
 static void refresh_network(void)
@@ -889,12 +1333,134 @@ static void refresh_network(void)
     quick_wifi(&net);
 }
 
+// Only the LVGL thread creates fonts. The TTF data stays in PSRAM for its lifetime.
+// The original locale key stores CN as 0 and EN as 1, opposite to the menu.
+static unsigned locale_index(unsigned language)
+{
+    return language <= 1 ? 1 - language : language;
+}
+
+static void apply_font(lv_font_t *font, uint8_t *bytes, uint8_t language)
+{
+    lv_font_t *previous = external_font;
+    uint8_t *old_bytes = font_bytes;
+    // Language rows are images. Keep them and the scroll position while loading.
+    bool keep_list = language_title && page() == LANGUAGE && pending_language;
+    if (keep_list) {
+        if (language_exit) {
+            lv_obj_delete(language_exit);
+            language_exit = NULL;
+        }
+        lv_label_set_text(language_title, "...");
+        lv_obj_set_style_text_font(language_title, ai_ui_get_text_font(), 0);
+    } else if (previous) clear_panel();
+    active_language = language;
+    external_font = font;
+    font_bytes = bytes;
+    lv_obj_set_style_text_font(ui.message, page_font(), 0);
+    lv_obj_set_height(ui.message, page_font()->line_height);
+    if (previous) {
+        lv_tiny_ttf_destroy(previous);
+        tal_psram_free(old_bytes);
+    }
+    if (!keep_list) ui.dirty = true;
+}
+
+static void select_language(unsigned language, bool persist)
+{
+    if (language == active_language || language == A100_EN) {
+        if (language != active_language) apply_font(NULL, NULL, A100_EN);
+        if (persist) ai_ui_locale_set_index(locale_index(language));
+        if (persist && page() == LANGUAGE) back();
+        return;
+    }
+    // Detach every label before releasing the old face. Keep only one TTF in PSRAM.
+    pending_language = language;
+    if (external_font || page() == LANGUAGE) apply_font(NULL, NULL, A100_EN);
+    if (!a100_font_request(language)) {
+        pending_language = 0;
+        ui.dirty = true;
+        settings_hint(TR("加载失败", "Load failed", "불러오기 실패", "ロード失敗"));
+        return;
+    }
+    save_language = persist;
+}
+
+static void service_language(void)
+{
+    if (selected_language >= 0) {
+        select_language((unsigned)selected_language, true);
+        selected_language = -1;
+    }
+    a100_font_data_t file;
+    if (!a100_font_take(&file)) return;
+    if (file.available) {
+        available_languages = file.available;
+        unsigned preferred = locale_index(ai_ui_locale_index());
+        if (available_languages & (1u << preferred)) select_language(preferred, false);
+        ui.dirty = true;
+        return;
+    }
+    pending_language = 0;
+    ui.dirty = true;
+    if (!file.data) {
+        settings_hint(TR("加载失败", "Load failed", "불러오기 실패", "ロード失敗"));
+        return;
+    }
+    const uint8_t *data = file.data;
+    bool valid = file.size >= 12 && ((!data[0] && data[1] == 1 && !data[2] && !data[3]) ||
+                                     !memcmp(data, "OTTO", 4));
+    unsigned tables = valid ? (data[4] << 8) + data[5] : 0;
+    valid = tables && tables <= (file.size - 12) / 16;
+    for (unsigned i = 0; valid && i < tables; ++i) {
+        const uint8_t *p = data + 12 + 16*i + 8;
+        uint32_t off = 0, len = 0;
+        for (unsigned j = 0; j < 4; ++j) {
+            off = (off << 8) | p[j];
+            len = (len << 8) | p[j+4];
+        }
+        if (off > file.size || len > file.size - off) valid = false;
+    }
+    lv_font_t *font = valid ? lv_tiny_ttf_create_data(data, file.size, 18) : NULL;
+    lv_font_glyph_dsc_t glyph = {0};
+    const uint32_t sample[] = {0, 0x4e2d, 0xd55c, 0x3042};
+    if (!font || !lv_font_get_glyph_dsc(font, &glyph, sample[file.language], 0) || glyph.is_placeholder) {
+        if (font) lv_tiny_ttf_destroy(font);
+        tal_psram_free(file.data);
+        settings_hint(TR("加载失败", "Load failed", "불러오기 실패", "ロード失敗"));
+        PR_WARN("A100 invalid font lang=%u", file.language);
+        return;
+    }
+    font->fallback = ai_ui_get_text_font();
+    apply_font(font, file.data, file.language);
+    if (save_language) {
+        ai_ui_locale_set_index(locale_index(file.language));
+        if (page() == LANGUAGE) back();
+    }
+    PR_NOTICE("A100 font loaded lang=%u bytes=%u", file.language, file.size);
+}
+
 static void tick(lv_timer_t *timer)
 {
     (void)timer;
+    service_language();
     if (lv_tick_elaps(ui.poll_at) >= 500) {
         ui.poll_at = lv_tick_get();
+        refresh_about_memory();
         refresh_network();
+    }
+    if (page() == ROLE) {
+        uint32_t elapsed = lv_tick_elaps(role_feedback_at);
+        if (roles.status == ROLE_SWITCHING && elapsed >= 15000) {
+            // Refresh if the action or UI queue was saturated. Never resubmit a switch here.
+            role_feedback_at = lv_tick_get();
+            ai_ui_notify_action(AI_UI_ACT_A100_ROLE, NULL, 0);
+        } else if ((roles.status == ROLE_SUCCESS && elapsed >= 1500) ||
+                   ((roles.status == ROLE_FAILED || roles.status == ROLE_OFFLINE || roles.status == ROLE_CHAT) &&
+                    elapsed >= 2000)) {
+            roles.status = ROLE_READY;
+            ui.dirty = true;
+        }
     }
     if (page() == NO_NETWORK && lv_tick_elaps(ui.offline_at) >= 2200) {
         back();
@@ -904,9 +1470,11 @@ static void tick(lv_timer_t *timer)
         ui.priority = 0;
     }
 
+    album_poll();
     if (ui.dirty) {
         draw();
     }
+    update_role_image();
     if (page() == CHEER && ui.cheer_mode) {
         cheer_refresh();
     }
@@ -920,7 +1488,17 @@ static void tick(lv_timer_t *timer)
 void a100_ui_message(uint32_t type, const uint8_t *data, int len)
 {
     lv_vendor_disp_lock();
-    if (type == AI_UI_DISP_A100_OFFLINE && page() != POWER) {
+    if (type == AI_UI_DISP_A100_ROLES && data && len == sizeof(roles)) {
+        uint8_t previous = roles.current;
+        uint32_t previous_revision = roles.revision;
+        memcpy(&roles, data, sizeof(roles));
+        if (page() == TALK && (previous_revision != roles.revision || previous != roles.current)) ui.dirty = true;
+        if (page() == ROLE) {
+            if (!role_present(preview) || previous != roles.current || roles.status == ROLE_SUCCESS) focus_role();
+            role_feedback_at = lv_tick_get();
+            ui.dirty = true;
+        }
+    } else if (type == AI_UI_DISP_A100_OFFLINE && page() != POWER) {
         ui.priority = 0;
         lv_obj_add_flag(ui.toast, LV_OBJ_FLAG_HIDDEN);
         ui.offline_at = lv_tick_get();
@@ -931,7 +1509,7 @@ void a100_ui_message(uint32_t type, const uint8_t *data, int len)
         ui.voice_mode = data[0];
         ui.dirty = true;
         if (data[1]) {
-            settings_hint(TR("切换失败", "Mode change failed"));
+            settings_hint(TR("切换失败", "Mode change failed", "변경 실패", "切替失敗"));
         }
     } else if (type == AI_UI_DISP_A100_CAPTION && ui.chat && data && len > 0) {
         size_t n = (size_t)len;
@@ -1025,12 +1603,14 @@ OPERATE_RET a100_ui_init(void)
     lv_obj_add_flag(ui.panel, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(ui.panel, LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_event_cb(ui.panel, touch, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(ui.panel, touch, LV_EVENT_PRESSING, NULL);
     lv_obj_add_event_cb(ui.panel, touch, LV_EVENT_RELEASED, NULL);
     ui.toast = box(lv_screen_active(), 260, 58, 90, SLATE);
     ui.message = label(ui.toast, "", 234, 0, WHITE);
     lv_label_set_long_mode(ui.message, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    lv_obj_set_height(ui.message, ai_ui_get_text_font()->line_height);
+    lv_obj_set_height(ui.message, page_font()->line_height);
     lv_obj_add_flag(ui.toast, LV_OBJ_FLAG_HIDDEN);
+    album = a100_album_state();
     ui.pages[0] = HOME;
     ui.poll_at = lv_tick_get();
     draw();

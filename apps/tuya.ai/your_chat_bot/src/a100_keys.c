@@ -3,6 +3,8 @@
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
 #include "a100_keys.h"
 #include "app_dp.h"
+#include "a100_roles.h"
+#include "a100_media.h"
 #include "tal_api.h"
 #include "ai_chat_main.h"
 #include "ai_user_event.h"
@@ -62,6 +64,7 @@ void a100_clear_pairing(void)
         return;
     }
     if (!tuya_iot_activated(client)) {
+        a100_roles_reset();
         // An inactive SDK client does not emit TUYA_EVENT_RESET_COMPLETE.
         netmgr_conn_set(NETCONN_WIFI, NETCONN_CMD_RESET, NULL);
         tal_system_reset();
@@ -92,6 +95,7 @@ void a100_finish_shutdown(void)
         return;
     }
 
+    a100_media_prepare_shutdown();
     PR_NOTICE("A100 deep sleep, wake GPIO46 rising");
     TDL_DISP_HANDLE_T display = tdl_disp_find_dev(DISPLAY_NAME);
     if (display) {

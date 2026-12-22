@@ -1,0 +1,203 @@
+diff --git a/t5_os/ap/components/bk_cli/shell_mailbox_cp1.c b/t5_os/ap/components/bk_cli/shell_mailbox_cp1.c
+index 39b8550..4fe6c60 100644
+--- a/t5_os/ap/components/bk_cli/shell_mailbox_cp1.c
++++ b/t5_os/ap/components/bk_cli/shell_mailbox_cp1.c
+@@ -15,7 +15,7 @@
+ #define ACK_STATE_MASK   0xFFFF
+ 
+ #define TX_QUEUE_LEN     8
+-#define RX_BUFF_SIZE     160
++#define RX_BUFF_SIZE     288
+ 
+ typedef struct
+ {
+diff --git a/t5_os/ap/components/bk_cli/shell_task.c b/t5_os/ap/components/bk_cli/shell_task.c
+index 99d3487..1bcda55 100644
+--- a/t5_os/ap/components/bk_cli/shell_task.c
++++ b/t5_os/ap/components/bk_cli/shell_task.c
+@@ -88,7 +88,7 @@
+ #define SHELL_ASSERT_BUF_LEN	140
+ 
+ #if (CMD_DEV == DEV_MAILBOX)
+-#define SHELL_RX_BUF_LEN		140
++#define SHELL_RX_BUF_LEN		288
+ #endif
+ #if (CMD_DEV == DEV_UART)
+ #define SHELL_RX_BUF_LEN		4
+@@ -1163,9 +1163,20 @@ static void tx_req_process(void)
+ 	return;
+ }
+ 
++/* A100 raw protocol hook: registered by the application after KV init. */
++static int (*s_a100_rx_hook)(unsigned char byte);
++
++void shell_set_a100_rx_hook(int (*hook)(unsigned char byte))
++{
++    u32 mask = shell_task_enter_critical();
++    s_a100_rx_hook = hook;
++    shell_task_exit_critical(mask);
++}
++
+ static void rx_ind_process(void)
+ {
+ 	u16   read_cnt, buf_len, echo_len;
++    int a100_raw_batch;
+ 	u16   i = 0;
+ 	u8    cmd_rx_done = bFALSE, need_backspace = bFALSE;
+ #if CONFIG_AT_DATA_MODE
+@@ -1194,9 +1205,19 @@ static void rx_ind_process(void)
+ 		read_cnt = cmd_dev->dev_drv->read(cmd_dev, rx_temp_buff, buf_len);
+ 
+ 		echo_len = 0;
++        a100_raw_batch = 0;
+ 
+ 		for(i = 0; i < read_cnt; i++)
+ 		{
++            /* Consume provisioning frames before Shell text/BKREG parsing and echo. */
++            if ((cmd_dev->dev_type == SHELL_DEV_UART || cmd_dev->dev_type == SHELL_DEV_MAILBOX) &&
++                cmd_line_buf.cur_cmd_type == CMD_TYPE_INVALID &&
++                cmd_line_buf.bkreg_state == BKREG_WAIT_01 &&
++                s_a100_rx_hook && s_a100_rx_hook(rx_temp_buff[i])) {
++                rx_temp_buff[i] = 0;
++                a100_raw_batch = 1;
++                continue;
++            }
+ 			if(cmd_line_buf.cur_cmd_type == CMD_TYPE_INVALID)
+ 			{
+ 				echo_len++;
+@@ -1372,7 +1393,7 @@ static void rx_ind_process(void)
+ 				break;  // cann't echo anything.
+ 			}
+ 
+-			if(cmd_line_buf.echo_enable)
++			if(cmd_line_buf.echo_enable && !a100_raw_batch)
+ 			{
+ 				echo_out(&rx_temp_buff[0], echo_len);
+ 				echo_out((u8 *)"\r\n", 2);
+@@ -1388,7 +1409,7 @@ static void rx_ind_process(void)
+ 			{
+ 				 // cann't echo anything.
+ 			}
+-			else if(cmd_line_buf.echo_enable)
++			else if(cmd_line_buf.echo_enable && !a100_raw_batch)
+ 			{
+ 				if(echo_len > 0)
+ 				{
+diff --git a/t5_os/cp/components/bk_cli/shell_task.c b/t5_os/cp/components/bk_cli/shell_task.c
+index f37363f..79a6a25 100755
+--- a/t5_os/cp/components/bk_cli/shell_task.c
++++ b/t5_os/cp/components/bk_cli/shell_task.c
+@@ -1164,9 +1164,34 @@ static void tx_req_process(void)
+ 	return;
+ }
+ 
++
++/* A100-FACTORY/1 frames bypass CLI echo/history entirely, including bad frames.
++ * The host sends "ap_cmd @A100"; intercept at @ before any key byte is echoed. */
++static int a100_factory_raw_rx(unsigned char byte)
++{
++    static unsigned char wire[288];
++    static unsigned int used;
++    static int active, discard;
++    if (byte == '@') { active = 1; discard = 0; used = 0; }
++    if (!active) return 0;
++    if (byte == '\n') {
++        if (!discard && used < sizeof(wire) - 1) {
++            wire[used++] = '\n';
++            shell_cmd_forward((char *)wire, used);
++        }
++        volatile unsigned char *p = wire;
++        for (unsigned int j = 0; j < sizeof(wire); ++j) p[j] = 0;
++        used = 0; active = 0; discard = 0;
++    } else if (used >= sizeof(wire) - 2 || (byte != '\r' && (byte < 32 || byte > 126))) {
++        discard = 1;
++    } else if (!discard) wire[used++] = byte;
++    return 1;
++}
++
+ static void rx_ind_process(void)
+ {
+ 	u16   read_cnt, buf_len, echo_len;
++    int a100_raw_batch;
+ 	u16   i = 0;
+ 	u8    cmd_rx_done = bFALSE, need_backspace = bFALSE;
+ #if CONFIG_AT_DATA_MODE
+@@ -1195,9 +1220,23 @@ static void rx_ind_process(void)
+ 		read_cnt = cmd_dev->dev_drv->read(cmd_dev, rx_temp_buff, buf_len);
+ 
+ 		echo_len = 0;
++        a100_raw_batch = 0;
+ 
+ 		for(i = 0; i < read_cnt; i++)
+ 		{
++            if (cmd_dev->dev_type == SHELL_DEV_UART && a100_factory_raw_rx(rx_temp_buff[i])) {
++                /* Remove consumed bytes from the batch echo, even with mixed input. */
++                if (rx_temp_buff[i] == '@') {
++                    /* The optional ap_cmd prefix was ordinary CLI text. Discard it;
++                     * the raw frame is forwarded exactly once by the handler. */
++                    cmd_line_buf.cur_cmd_type = CMD_TYPE_INVALID;
++                    cmd_line_buf.cmd_data_len = 0;
++                    memset(cmd_line_buf.cmd_buff, 0, sizeof(cmd_line_buf.cmd_buff));
++                }
++                rx_temp_buff[i] = 0;
++                a100_raw_batch = 1;
++                continue;
++            }
+ 			if(cmd_line_buf.cur_cmd_type == CMD_TYPE_INVALID)
+ 			{
+ 				echo_len++;
+@@ -1350,7 +1389,7 @@ static void rx_ind_process(void)
+ 				break;  // cann't echo anything.
+ 			}
+ 
+-			if(cmd_line_buf.echo_enable)
++			if(cmd_line_buf.echo_enable && !a100_raw_batch)
+ 			{
+ 				echo_out(&rx_temp_buff[0], echo_len);
+ 				echo_out((u8 *)"\r\n", 2);
+@@ -1366,7 +1405,7 @@ static void rx_ind_process(void)
+ 			{
+ 				 // cann't echo anything.
+ 			}
+-			else if(cmd_line_buf.echo_enable)
++			else if(cmd_line_buf.echo_enable && !a100_raw_batch)
+ 			{
+ 				if(echo_len > 0)
+ 				{
+diff --git a/t5_os/cp/components/bk_cli/shell_uart.c b/t5_os/cp/components/bk_cli/shell_uart.c
+index 0c41217..3b88488 100755
+--- a/t5_os/cp/components/bk_cli/shell_uart.c
++++ b/t5_os/cp/components/bk_cli/shell_uart.c
+@@ -10,7 +10,7 @@
+ 
+ #define TX_QUEUE_LEN     8
+ #define TX_BUFF_SIZE     1024
+-#define RX_BUFF_SIZE     200
++#define RX_BUFF_SIZE     288
+ #define ECHO_BUFF_SIZE   64
+ 
+ typedef struct
+diff --git a/t5_os/projects/tuya_app/ap/config/bk7258_ap/config b/t5_os/projects/tuya_app/ap/config/bk7258_ap/config
+--- a/t5_os/projects/tuya_app/ap/config/bk7258_ap/config
++++ b/t5_os/projects/tuya_app/ap/config/bk7258_ap/config
+@@ -116,7 +116,7 @@
+ CONFIG_UART_PRINT_PORT=1
+ CONFIG_PRINTF_BUF_SIZE=256
+ CONFIG_DUMP_ENABLE=n
+-CONFIG_UART_PRINT_BAUD_RATE=460800
++CONFIG_UART_PRINT_BAUD_RATE=921600
+ CONFIG_DUMP_UART_PRINT_PORT=1
+ 
+ CONFIG_RANDOM_MAC_ADDR=n
+diff --git a/t5_os/projects/tuya_app/cp/config/bk7258/config b/t5_os/projects/tuya_app/cp/config/bk7258/config
+--- a/t5_os/projects/tuya_app/cp/config/bk7258/config
++++ b/t5_os/projects/tuya_app/cp/config/bk7258/config
+@@ -32,7 +32,7 @@
+ CONFIG_AON_RTC=y
+ CONFIG_AON_RTC_64BIT=y
+ CONFIG_DUMP_ENABLE=n
+-CONFIG_UART_PRINT_BAUD_RATE=460800
++CONFIG_UART_PRINT_BAUD_RATE=921600
+ CONFIG_BK_MAC_ADDR_CHECK=n
+ CONFIG_TUYA_DEBUG_FIRMWARE=n
+ 

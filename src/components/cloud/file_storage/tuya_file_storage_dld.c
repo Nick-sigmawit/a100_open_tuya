@@ -53,6 +53,7 @@ typedef struct {
     http_session_t        http_session;
     uint32_t              upd_fc;
     uint32_t              dld_fc;
+    OPERATE_RET           batch_error;
     uint32_t              first_packet;
     uint8_t               iv[16];
     DELAYED_WORK_HANDLE   run_work;
@@ -128,8 +129,8 @@ static OPERATE_RET __dl_mq_rept(cJSON *req_root, char *event, uint32_t code, cha
     TUYA_CHECK_NULL_RETURN(body, OPRT_MALLOC_FAILED);
 
     tuya_iot_client_t *client = tuya_iot_client_get();
-    rt = tuya_mqtt_protocol_data_publish(&client->mqctx, PRO_DEV_DA_RESP, (const uint8_t *)body, strlen(body));
-    PR_DEBUG("mq rept rt:%d", rt);
+    rt = tuya_mqtt_protocol_data_publish(&client->mqctx, PRO_MQ_APP_PROTOCOL_TX, (const uint8_t *)body, strlen(body));
+    PR_DEBUG("file dl reply event=%s code=%u rt=%d", event, code, rt);
     Free(body);
     return rt;
 }
@@ -149,6 +150,7 @@ static OPERATE_RET __dl_event_start(cJSON *root)
     rt           = s_file_dld_ctx.app.notify_cb(FILE_DL_TYPE_START, &start_data, &errmsg);
     PR_DEBUG("app handle start rt:%d", rt);
     PR_DEBUG("start fc:%d", files_count->valueint);
+    s_file_dld_ctx.batch_error = rt;
     s_file_dld_ctx.dld_fc = 0;
     s_file_dld_ctx.upd_fc = 0;
     rt                    = __dl_mq_rept(root, "startAnswer", rt, NULL, errmsg);
@@ -204,7 +206,6 @@ OPERATE_RET __dl_get_storage_config(void)
         memset(*config_key_store[idx], 0, vaule_len + 1);
         memcpy(*config_key_store[idx], child->valuestring, vaule_len);
 
-        PR_DEBUG("idx:%d,key:%s,len:%d,value:%s", idx, key[idx], vaule_len, *config_key_store[idx]);
     }
 
     cJSON_Delete(result);
@@ -345,7 +346,7 @@ static OPERATE_RET __dl_file_storage_http_get(char *url)
     }
 
     // cbc encode should align 16
-    if (resp->content_length % 16) {
+    if (resp->content_length < 80 || resp->content_length % 16) {
         PR_ERR("content length %d not align 16", resp->content_length);
         http_free_response_hdr(&resp);
         http_close_session(&s_file_dld_ctx.http_session);
@@ -409,7 +410,6 @@ static OPERATE_RET __dl_get_file_from_cloud(char *filename)
     memset(config->object, 0, object_len);
     snprintf(config->object, object_len, "%s/%s", config->pathconfig, filename);
 
-    PR_DEBUG("url:%s", url);
     rt = __dl_file_storage_http_get(url);
     Free(url);
     Free(config->object);
@@ -494,7 +494,7 @@ static OPERATE_RET __dl_event_single_uploaded(cJSON *root)
     rt = s_file_dld_ctx.app.notify_cb(FILE_DL_TYPE_TRANS_START, &start_info, NULL);
 
     uint32_t frag_num = cJSON_GetArraySize(frag_fn);
-    for (idx = 0; idx < frag_num; idx++) {
+    for (idx = 0; rt == OPRT_OK && idx < frag_num; idx++) {
         cJSON *cloud_file_name = cJSON_GetArrayItem(frag_fn, idx);
         if (!cJSON_IsString(cloud_file_name) || NULL == cloud_file_name->valuestring) {
             PR_ERR("frag_fn[%u] invalid", idx);
@@ -509,13 +509,16 @@ static OPERATE_RET __dl_event_single_uploaded(cJSON *root)
     }
 
     PR_DEBUG("notify tans end rt:%d", rt);
-    __dl_mq_rept(root, "downloaded", rt, NULL, NULL);
 
     FILE_DL_TRANS_END_INFO_T trans_end = {0};
     trans_end.ret                      = rt;
-    s_file_dld_ctx.app.notify_cb(FILE_DL_TYPE_TRANS_END, &trans_end, NULL);
+    // The application can reject an incomplete file or fail to commit it to Flash.
+    OPERATE_RET saved = s_file_dld_ctx.app.notify_cb(FILE_DL_TYPE_TRANS_END, &trans_end, NULL);
+    if (rt == OPRT_OK) rt = saved;
+    __dl_mq_rept(root, "downloaded", rt, NULL, NULL);
 
-    s_file_dld_ctx.dld_fc++;
+    if (rt == OPRT_OK) s_file_dld_ctx.dld_fc++;
+    else s_file_dld_ctx.batch_error = rt;
     PR_DEBUG("dl fc:%d, upd fc:%d", s_file_dld_ctx.dld_fc, s_file_dld_ctx.upd_fc);
 
 EXIT:
@@ -532,7 +535,7 @@ EXIT:
 static OPERATE_RET __dl_event_uploaded_all_finished(cJSON *root)
 {
     OPERATE_RET rt = OPRT_OK;
-    if (0 == s_file_dld_ctx.dld_fc) {
+    if (0 == s_file_dld_ctx.dld_fc && !s_file_dld_ctx.batch_error) {
         PR_ERR("no file download");
         return rt;
     }
@@ -543,11 +546,15 @@ static OPERATE_RET __dl_event_uploaded_all_finished(cJSON *root)
     s_file_dld_ctx.upd_fc = succFc->valueint;
     PR_DEBUG("app upd fc:%d, dl fc:%d", s_file_dld_ctx.upd_fc, s_file_dld_ctx.dld_fc);
 
-    __dl_mq_rept(root, "downloadFinish", 0, NULL, NULL);
+    __dl_mq_rept(root, "downloadFinish", s_file_dld_ctx.batch_error, NULL, NULL);
     FILE_DL_END_INFO_T end_info = {0};
     end_info.upd_fc             = s_file_dld_ctx.upd_fc;
     end_info.dld_fc             = s_file_dld_ctx.dld_fc;
     s_file_dld_ctx.app.notify_cb(FILE_DL_TYPE_END, &end_info, NULL);
+    // Some panels send uploaded + uploadFinished without a separate start.
+    s_file_dld_ctx.dld_fc = 0;
+    s_file_dld_ctx.upd_fc = 0;
+    s_file_dld_ctx.batch_error = OPRT_OK;
     return rt;
 }
 
@@ -592,6 +599,7 @@ static OPERATE_RET __dl_event_delete(cJSON *root)
     for (idx = 0; idx < fn_num; idx++) {
         cJSON                   *file_name = cJSON_GetArrayItem(real_fn, idx);
         FILE_DL_QUERY_DEL_INFO_T del_info  = {0};
+        if (!cJSON_IsString(file_name)) return OPRT_CJSON_GET_ERR;
         del_info.file_name                 = Malloc(strlen(file_name->valuestring) + 1);
         TUYA_CHECK_NULL_RETURN(del_info.file_name, OPRT_MALLOC_FAILED);
         memset(del_info.file_name, 0, strlen(file_name->valuestring) + 1);
@@ -607,7 +615,6 @@ static OPERATE_RET __dl_event_delete(cJSON *root)
 static void __dl_mq_work_cb(void *msg)
 {
     char  *root_str = (char *)msg;
-    PR_NOTICE("root_str:%s", root_str);
     cJSON *root     = cJSON_Parse(root_str);
     Free(root_str);
     if (NULL == root) {
@@ -650,14 +657,14 @@ static void __dl_mq_protocol_cb(tuya_protocol_event_t *ev)
 
     cJSON *data     = ev->data ? ev->data : ev->root_json;
     cJSON *req_type = cJSON_GetObjectItem(data, "reqType");
-    if (NULL == req_type || strcmp(req_type->valuestring, MQ_FILE_STORAGE_DL) != 0) {
+    if (!cJSON_IsString(req_type) || strcmp(req_type->valuestring, MQ_FILE_STORAGE_DL) != 0) {
         return;
     }
 
     cJSON *sid    = cJSON_GetObjectItem(data, "sid");
     cJSON *prefix = cJSON_GetObjectItem(data, "prefix");
     cJSON *event  = cJSON_GetObjectItem(data, "event");
-    if (NULL == sid || NULL == prefix || NULL == event) {
+    if (NULL == sid || !cJSON_IsString(prefix) || !cJSON_IsString(event)) {
         PR_ERR("get cjson error");
         return;
     }
@@ -722,7 +729,6 @@ static int __dl_post_activate_event(void *data)
 
     cJSON *tc_key = cJSON_GetObjectItem(result, "tckey");
     TUYA_CHECK_NULL_RETURN(tc_key, OPRT_CJSON_GET_ERR);
-    PR_DEBUG("tckey:%s", tc_key->valuestring);
     tuya_base64_decode(tc_key->valuestring, s_file_dld_ctx.tc_key);
     rt = core_kv_set(KV_FILE_DL_TC_KEY, (const uint8_t *)s_file_dld_ctx.tc_key, sizeof(s_file_dld_ctx.tc_key));
     cJSON_Delete(result);
@@ -755,6 +761,11 @@ static void __dl_run_work_cb(void *data)
                                                   __dl_post_activate_event,
                                                   SUBSCRIBE_TYPE_ONETIME));
         }
+        goto EXIT;
+    }
+    if (out_len != sizeof(s_file_dld_ctx.tc_key)) {
+        core_free(out);
+        TUYA_CALL_ERR_LOG(__dl_post_activate_event(NULL));
         goto EXIT;
     }
     memcpy(s_file_dld_ctx.tc_key, out, out_len);

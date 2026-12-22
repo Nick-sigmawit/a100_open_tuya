@@ -360,6 +360,34 @@ OPERATE_RET ai_agent_cloud_alert(AI_ALERT_TYPE_E type)
     return ai_agent_send_text(alert_prompt);
 }
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+OPERATE_RET a100_agent_bind_role(const char *role_id, unsigned type, const char *lang)
+{
+    if (!role_id || !*role_id || strlen(role_id) > 128 || type > 2 ||
+        !lang || (strcmp(lang, "zh") && strcmp(lang, "en"))) {
+        return OPRT_INVALID_PARM;
+    }
+    cJSON *body = cJSON_CreateObject();
+    if (!body || !cJSON_AddNumberToObject(body, "bindRoleType", type) ||
+        !cJSON_AddStringToObject(body, "roleId", role_id) ||
+        !cJSON_AddStringToObject(body, "requestLang", lang)) {
+        cJSON_Delete(body);
+        return OPRT_MALLOC_FAILED;
+    }
+    char *json = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    if (!json) return OPRT_MALLOC_FAILED;
+    cJSON *result = NULL;
+    int rc = atop_service_comm_post_simple("thing.ai.agent.role.bind-with-role", "1.0", json, NULL, &result);
+    cJSON_free(json);
+    const cJSON *accepted = cJSON_IsObject(result) ? cJSON_GetObjectItemCaseSensitive(result, "result") : result;
+    bool ok = cJSON_IsTrue(accepted);
+    PR_NOTICE("A100 bind-with-role tp=%u lang=%s rc=%d response=%d accepted=%d", type, lang, rc, result ? result->type : -1, ok);
+    cJSON_Delete(result);
+    return rc != OPRT_OK ? rc : ok ? OPRT_OK : OPRT_COM_ERROR;
+}
+#endif
+
 /**
 @brief Switch AI agent role
 @param role Role name to switch to

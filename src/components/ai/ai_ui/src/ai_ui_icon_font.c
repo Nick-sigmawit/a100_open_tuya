@@ -98,7 +98,9 @@ lv_font_t *ai_ui_get_text_font(void)
 {
     lv_font_t *font = NULL;
 
-#if defined(FONT_TEXT_SIZE_14_1) && (FONT_TEXT_SIZE_14_1 == 1)
+#if defined(BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855) && BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    font = (lv_font_t *)&lv_font_montserrat_18;
+#elif defined(FONT_TEXT_SIZE_14_1) && (FONT_TEXT_SIZE_14_1 == 1)
     font = (lv_font_t *)&font_puhui_14_1;
 #elif defined(FONT_TEXT_SIZE_18_2) && (FONT_TEXT_SIZE_18_2 == 1)
     font = (lv_font_t *)&font_puhui_18_2;

@@ -11,6 +11,9 @@
 #include "ai_ui_manage.h"
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
 #include "app_dp.h"
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+#include "a100_roles.h"
+#endif
 #include "a100_keys.h"
 #include "a100_ui.h"
 #include "ai_chat_main.h"
@@ -68,6 +71,9 @@ static void __app_ui_action_handle(AI_UI_ACTION_E action, uint8_t *data, uint32_
 {
     switch (action) {
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    case AI_UI_ACT_A100_ROLE:
+        a100_roles_action(data, len);
+        break;
     case AI_UI_ACT_A100_SLEEP:
         a100_finish_shutdown();
         break;

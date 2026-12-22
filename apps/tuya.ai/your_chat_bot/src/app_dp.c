@@ -2,6 +2,7 @@
 #include "app_dp.h"
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
 #include "a100_keys.h"
+#include "a100_roles.h"
 #endif
 #include "ai_chat_main.h"
 #include "mqtt_service.h"
@@ -177,6 +178,10 @@ void app_dp_receive(const dp_obj_recv_t *msg)
     for (unsigned i = 0; i < msg->dpscnt; ++i) {
         const dp_obj_t *dp = &msg->dps[i];
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+        if (dp->type == PROP_STR && (dp->id == 103 || (dp->id >= 106 && dp->id <= 109))) {
+            a100_roles_receive(dp->id, dp->value.dp_str);
+            continue;
+        }
         if (dp->id == DP_EXIT_CHAT && dp->type == PROP_BOOL && dp->value.dp_bool) {
             a100_exit_chat();
         }

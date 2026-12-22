@@ -81,6 +81,10 @@ OPERATE_RET ai_agent_cloud_alert(AI_ALERT_TYPE_E type);
 */
 OPERATE_RET ai_agent_role_switch(char *role);
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+OPERATE_RET a100_agent_bind_role(const char *role_id, unsigned type, const char *lang);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

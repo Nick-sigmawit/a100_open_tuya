@@ -29,6 +29,9 @@ endif()
 
 # Font sources
 aux_source_directory(${MODULE_PATH}/font FONT_SRCS)
+if (CONFIG_BOARD_CHOICE STREQUAL "TUYA_T5AI_BOARD_JD9855")
+    list(FILTER FONT_SRCS EXCLUDE REGEX "font_puhui_.*[.]c$")
+endif()
 aux_source_directory(${MODULE_PATH}/font/emoji EMOJI_SRCS)
 
 # Icon sources: select version-specific subdirectory

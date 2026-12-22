@@ -46,6 +46,9 @@
 #include "app_chat_bot.h"
 #include "app_dp.h"
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+#include "a100_roles.h"
+#endif
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
 #include "a100_keys.h"
 #endif
 #include "reset_netcfg.h"
@@ -190,6 +193,9 @@ void user_event_handler_on(tuya_iot_client_t *client, tuya_event_msg_t *event)
     case TUYA_EVENT_RESET: {
         tuya_reset_type_t reset_type = (tuya_reset_type_t)event->value.asInteger;
         PR_INFO("Device Reset:%d", reset_type);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+        a100_roles_reset();
+#endif
 
 #if defined(ENABLE_COMP_AI_DISPLAY) && (ENABLE_COMP_AI_DISPLAY == 1)
         ai_ui_disp_msg(AI_UI_DISP_NETCFG_RESET, NULL, 0);
@@ -337,6 +343,11 @@ void user_main(void)
         return;
     }
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    if (a100_roles_init() != OPRT_OK) {
+        PR_ERR("A100 role initialization failed");
+    }
+#endif
     ret = app_chat_bot_init();
     if (ret != OPRT_OK) {
         PR_ERR("app_chat_bot_init failed");
@@ -349,6 +360,10 @@ void user_main(void)
     }
 #endif
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    // Role KV may have been restored before the UI queue existed.
+    if (ret == OPRT_OK) a100_roles_action(NULL, 0);
+#endif
     /* Start tuya iot task */
     tuya_iot_start(&ai_client);
 
@@ -402,7 +417,11 @@ static void tuya_app_thread(void *arg)
 void tuya_app_main(void)
 {
     THREAD_CFG_T thrd_param = {0};
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    thrd_param.stackDepth   = 8192; // includes synchronous LittleFS mount
+#else
     thrd_param.stackDepth   = 4096;
+#endif
     thrd_param.priority     = 4;
     thrd_param.thrdname     = "tuya_app_main";
     /* Stack must be internal DRAM: esp_partition_mmap / flash pause cache (ESP-SR) asserts

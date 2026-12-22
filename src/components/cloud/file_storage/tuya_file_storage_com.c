@@ -56,7 +56,6 @@ static void __file_storage_calc_s3_sign(char *date, char signature[64],
     snprintf(canonical_headers, canonical_headers_len,
              "host:%s.%s\nx-amz-content-sha256:%s\nx-amz-date:%s\nx-amz-security-token:%s\n", config->bucket,
              config->endpoint, unsigned_payload, date, config->token);
-    PR_DEBUG("canonical_headers:%s", canonical_headers);
 
     int canonical_request_len = strlen(config->object) + strlen(canonical_query_string) + canonical_headers_len +
                                 strlen(S3_SIGNED_HEADERS) + strlen(unsigned_payload) + 64;
@@ -65,7 +64,6 @@ static void __file_storage_calc_s3_sign(char *date, char signature[64],
     memset(canonical_request, 0, canonical_request_len);
     snprintf(canonical_request, canonical_request_len, "%s\n%s\n%s\n%s\n%s\n%s", method_string, config->object,
              canonical_query_string, canonical_headers, S3_SIGNED_HEADERS, unsigned_payload);
-    PR_DEBUG("canonical_request:%s", canonical_request);
 
     uint8_t sha_canonical_request[SHA256_HEX_LEN];
     core_sha256_ret((uint8_t *)canonical_request, strlen(canonical_request), sha_canonical_request, 0);
@@ -79,14 +77,11 @@ static void __file_storage_calc_s3_sign(char *date, char signature[64],
     memcpy(year_mon_day, date, 8);
     char scope[64] = {0};
     snprintf(scope, 64, "%s/%s/s3/aws4_request", year_mon_day, config->region);
-    PR_DEBUG("scope:%s", scope);
     char string_to_sign[256] = {0};
     snprintf(string_to_sign, 256, "AWS4-HMAC-SHA256\n%s\n%s\n%s", date, scope, string_canonical_request);
-    PR_DEBUG("string_to_sign:%s", string_to_sign);
 
     char key[64] = {0};
     snprintf(key, 64, "AWS4%s", config->sk);
-    PR_DEBUG("key:%s", key);
     uint8_t date_key[SHA256_HEX_LEN] = {0};
     core_sha256_mac((uint8_t *)key, strlen(key), (uint8_t *)year_mon_day, strlen(year_mon_day), date_key);
     uint8_t date_region_key[SHA256_HEX_LEN] = {0};
@@ -140,8 +135,6 @@ static void __file_storage_build_cos_headers(FILE_STORAGE_HEADER_PARAM_T *header
         string_sign_key[idx] = tuya_tolower(string_sign_key[idx]);
     }
 
-    PR_DEBUG("key_time:%s,key_time_len:%d,strlen:%d", key_time, key_time_len, (int)strlen(key_time));
-    PR_DEBUG("string_sign_key:%s", string_sign_key);
 
     char *http_string            = NULL;
     int   malloc_http_string_len = strlen(config->object) + 64;
@@ -152,7 +145,6 @@ static void __file_storage_build_cos_headers(FILE_STORAGE_HEADER_PARAM_T *header
     }
     memset(http_string, 0, malloc_http_string_len);
     snprintf(http_string, malloc_http_string_len, "%s\n%s\n\n\n", method_string, config->object);
-    PR_DEBUG("http_string:%s,strlen:%d", http_string, (int)strlen(http_string));
 
     uint8_t hex_sum[SHA1_HEX_LEN];
     uint8_t http_string_sha[SHA1_STRING_LEN] = {0};
@@ -162,7 +154,6 @@ static void __file_storage_build_cos_headers(FILE_STORAGE_HEADER_PARAM_T *header
         http_string_sha[idx] = tuya_tolower(http_string_sha[idx]);
     }
     core_free(http_string);
-    PR_DEBUG("http_string_sha:%s", http_string_sha);
 
     char    StringToSign[ST_DATE_LEN + SHA1_STRING_LEN + 16] = {0};
     uint8_t hex_Signature[SHA1_HEX_LEN]                      = {0};
@@ -175,7 +166,6 @@ static void __file_storage_build_cos_headers(FILE_STORAGE_HEADER_PARAM_T *header
     for (idx = 0; idx < (int)strlen((char *)http_string_sha); idx++) {
         string_Signature[idx] = tuya_tolower(string_Signature[idx]);
     }
-    PR_DEBUG("string_Signature:%s", string_Signature);
 
     snprintf(header_para->auth_buf, sizeof(header_para->auth_buf),
              "q-sign-algorithm=sha1&q-ak=%s&q-sign-time=%s&q-key-time=%s&q-header-list=&q-url-param-list=&q-"
@@ -248,7 +238,6 @@ static void __file_storage_build_azure_headers(FILE_STORAGE_HEADER_PARAM_T *head
     }
     header_para->sv_buf[idx] = '\0';
 
-    PR_DEBUG("SV = %s", header_para->sv_buf);
 
     int n = 0;
     header_para->headers[n].key = "x-ms-blob-type";

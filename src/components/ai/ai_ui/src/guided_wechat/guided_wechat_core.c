@@ -55,7 +55,11 @@ static const lv_font_t *__status_bar_text_font(void)
     /* English mode labels are materially longer than their Chinese
      * equivalents. Use the already bundled 14 px font only in the status bar
      * so the mode, emotion, and state keep separate visual space. */
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    return &lv_font_montserrat_14;
+#else
     return ai_ui_locale_is_english() ? &font_puhui_14_1 : ai_ui_get_text_font();
+#endif
 }
 
 /***********************************************************

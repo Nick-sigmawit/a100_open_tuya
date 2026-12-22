@@ -837,7 +837,11 @@
 #endif
 
 /* Built-in TTF decoder */
+#if defined(BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855) && BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+#define LV_USE_TINY_TTF 1
+#else
 #define LV_USE_TINY_TTF 0
+#endif
 #if LV_USE_TINY_TTF
     /* Enable loading TTF data from files */
     #define LV_TINY_TTF_FILE_SUPPORT 0
