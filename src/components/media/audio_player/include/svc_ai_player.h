@@ -405,6 +405,8 @@ OPERATE_RET tuya_ai_player_set_volume(AI_PLAYER_HANDLE handle, int volume);
 
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
 OPERATE_RET a100_queue_volume_ding(void);
+OPERATE_RET a100_queue_music_continue(void);
+OPERATE_RET a100_queue_shake(void);
 void a100_player_chat_active(bool active);
 bool a100_player_in_chat(void);
 #endif

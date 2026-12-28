@@ -173,8 +173,12 @@ static bool valid_name(const char *name)
 }
 const char *a100_font_import_command(const char *cmd, const char *payload, char answer[65])
 {
+    bool block = !strcmp(cmd, "FNDATA");
+    if (block) a100_font_diag('T', 0, 0);
     (void)a100_font_import_active();
+    if (block) a100_font_diag('A', 0, 0);
     s_last_time = tal_system_get_millisecond();
+    if (block) a100_font_diag('C', 0, 0);
     if (!strcmp(cmd, "FNHELLO")) { strcpy(answer, "A100-FONT/4:168"); return NULL; }
     if (!a100_storage_is_ready()) return "FONT_FS_NOT_READY";
     if (!strcmp(cmd, "FNREBOOT")) {
@@ -260,13 +264,15 @@ const char *a100_font_import_command(const char *cmd, const char *payload, char 
         s_size = size; s_offset = 0; s_last_size = 0;
         strcpy(answer, "0"); return NULL;
     }
-    if (!strcmp(cmd, "FNDATA")) {
+    if (block) {
+        a100_font_diag('O', 0, 0);
         if (!s_file) return "FONT_NO_SESSION";
         size_t len = strlen(payload);
         if (len < 9 || len > 231 || payload[6] != ':') return "BAD_PAYLOAD";
         char off[7]; memcpy(off, payload, 6); off[6] = 0;
         if (!hex_string(off, 6)) return "BAD_PAYLOAD";
         unsigned offset = (unsigned)strtoul(off, NULL, 16);
+        a100_font_diag('X', 0, 0);
         static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         uint8_t data[168]; size_t n = 0; unsigned acc = 0, bits = 0;
         for (size_t i = 7; i < len; ++i) {
@@ -278,15 +284,21 @@ const char *a100_font_import_command(const char *cmd, const char *payload, char 
                 bits -= 8; data[n++] = (uint8_t)(acc >> bits);
             }
         }
+        a100_font_diag('Y', 0, 0);
         if (!n || (len - 7) % 4 == 1 || (bits && (acc & ((1U << bits) - 1U)))) return "BAD_PAYLOAD";
         if (offset == s_last_offset && s_last_size == n && s_offset == offset + n &&
             !memcmp(data, s_last, n)) {
+            a100_font_diag('R', 0, 0);
             snprintf(answer, 65, "%u", s_offset); return NULL;
         }
         if (offset != s_offset || offset + n > s_size) return "FONT_OFFSET";
         if (!offset && (n < 4 || (memcmp(data, "\x00\x01\x00\x00", 4) &&
                                 memcmp(data, "OTTO", 4)))) return "FONT_FORMAT";
-        if (tkl_fwrite(data, n, s_file) != (int)n) { font_abort(); return "FONT_IO"; }
+        // V4 acknowledges a block only after its complete write succeeds.
+        a100_font_diag('W', (uint32_t)n, 0);
+        int written = tkl_fwrite(data, n, s_file);
+        a100_font_diag('D', (uint32_t)written, 0);
+        if (written != (int)n) { font_abort(); return "FONT_IO"; }
         memcpy(s_last, data, n); s_last_size = n; s_last_offset = offset;
         s_offset += (unsigned)n;
         snprintf(answer, 65, "%u", s_offset); return NULL;

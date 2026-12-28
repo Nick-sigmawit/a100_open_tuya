@@ -253,7 +253,24 @@ static void touchpad_read(lv_indev_t *indev_drv, lv_indev_data_t *data)
         return;
     }
 
+#if defined(BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855) && BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    static uint32_t last, report, max_gap, presses, errors;
+    static bool down;
+    uint32_t stamp = tal_system_get_millisecond();
+    if (last && stamp - last > max_gap) max_gap = stamp - last;
+    last = stamp;
+    if (tdl_tp_dev_read(tp_node->tp_hdl, 1, &point, &point_num) != OPRT_OK) errors++;
+    if (point_num && !down) presses++;
+    down = point_num != 0;
+    if (stamp - report >= 5000) {
+        if (presses || errors || max_gap >= 150)
+            PR_NOTICE("A100 touch presses=%u errors=%u max_gap_ms=%u", presses, errors, max_gap);
+        report = stamp;
+        max_gap = presses = errors = 0;
+    }
+#else
     tdl_tp_dev_read(tp_node->tp_hdl, 1, &point, &point_num);
+#endif
     /*Save the pressed coordinates and the state*/
     if (point_num > 0) {
         data->state = LV_INDEV_STATE_PRESSED;

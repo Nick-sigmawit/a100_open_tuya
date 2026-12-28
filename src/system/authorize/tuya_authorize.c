@@ -408,6 +408,25 @@ OPERATE_RET tuya_authorize_init(void)
     return ret;
 }
 
+static void (*cli_result_cb)(bool verified);
+
+void tuya_authorize_set_cli_result_cb(void (*cb)(bool verified))
+{
+    cli_result_cb = cb;
+}
+
+// Do not use tuya_authorize_read here. It can fall back to OTP and
+// overwrite the static buffers used by the running IoT client.
+static bool cli_record_matches(const char *key, const char *expected)
+{
+    uint8_t *data = NULL;
+    size_t len = 0;
+    bool ok = tal_kv_get(key, &data, &len) == OPRT_OK && data &&
+              len == strlen(expected) && memcmp(data, expected, len) == 0;
+    if (data) tal_kv_free(data);
+    return ok;
+}
+
 static void cli_authorize(int argc, char *argv[])
 {
     if (argc < 3) {
@@ -421,8 +440,7 @@ static void cli_authorize(int argc, char *argv[])
     char *authkey     = argv[2];
     int   uuid_len    = strlen(uuid);
     int   authkey_len = strlen(authkey);
-    PR_DEBUG("uuid:%s(%d)", uuid, uuid_len);
-    PR_DEBUG("authkey:%s(%d)", authkey, authkey_len);
+    PR_DEBUG("Authorization lengths: uuid=%d key=%d", uuid_len, authkey_len);
 
     if ((uuid_len != UUID_LENGTH && uuid_len != UUID_LENGTH_16) || (authkey_len != AUTHKEY_LENGTH)) {
         tal_cli_echo("uuid length must be 20/16, authkey length must be 32");
@@ -458,6 +476,17 @@ static void cli_authorize(int argc, char *argv[])
     license.authkey            = authkey;
 
     OPERATE_RET rt = tuya_authorize_write_with_storage(&license, mac, storage);
+    if (storage == 0 && cli_result_cb) {
+        bool verified = rt == OPRT_OK && cli_record_matches(KVKEY_TYOPEN_UUID, uuid) &&
+                        cli_record_matches(KVKEY_TYOPEN_AUTHKEY, authkey);
+        if (verified) {
+            tal_cli_echo("Authorization write succeeds.\r\n");
+        } else {
+            tal_cli_echo("Authorization write failure.\r\n");
+        }
+        cli_result_cb(verified);
+        return;
+    }
     if (OPRT_OK == rt) {
         if (storage == 0) {
             tal_cli_echo(

@@ -55,6 +55,9 @@ static int user_provided_block_device_read(const struct lfs_config *c, lfs_block
                                            lfs_size_t size)
 {
     OPERATE_RET ret = tkl_flash_read(lfs_flash_addr + c->block_size * block + off, buffer, size);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    if (ret != OPRT_OK) PR_ERR("A100 KV read block=%u rc=%d", (unsigned)block, ret);
+#endif
     return (OPRT_OK == ret) ? LFS_ERR_OK : LFS_ERR_IO;
 }
 
@@ -62,12 +65,18 @@ static int user_provided_block_device_prog(const struct lfs_config *c, lfs_block
                                            const void *buffer, lfs_size_t size)
 {
     OPERATE_RET ret = tkl_flash_write(lfs_flash_addr + c->block_size * block + off, buffer, size);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    if (ret != OPRT_OK) PR_ERR("A100 KV write block=%u rc=%d", (unsigned)block, ret);
+#endif
     return (OPRT_OK == ret) ? LFS_ERR_OK : LFS_ERR_IO;
 }
 
 static int user_provided_block_device_erase(const struct lfs_config *c, lfs_block_t block)
 {
     OPERATE_RET ret = tkl_flash_erase(lfs_flash_addr + c->block_size * block, c->block_size);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    if (ret != OPRT_OK) PR_ERR("A100 KV erase block=%u rc=%d", (unsigned)block, ret);
+#endif
     return (OPRT_OK == ret) ? LFS_ERR_OK : LFS_ERR_IO;
 }
 
@@ -104,10 +113,22 @@ static OPERATE_RET kv_storage_init(void)
     lfs_cfg.block_cycles   = 500;
 
     result = lfs_mount(&lfs, &lfs_cfg);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    PR_NOTICE("A100 KV mount rc=%d", result);
+#endif
     if (LFS_ERR_OK != result) {
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+        PR_ERR("A100 KV format begin: mount rc=%d", result);
+#endif
         result = lfs_format(&lfs, &lfs_cfg);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+        PR_NOTICE("A100 KV format rc=%d", result);
+#endif
         if (LFS_ERR_OK == result) {
             result = lfs_mount(&lfs, &lfs_cfg);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+            PR_NOTICE("A100 KV remount rc=%d", result);
+#endif
         }
     }
 
@@ -187,6 +208,12 @@ static OPERATE_RET kv_storage_read(const char *key, uint8_t **data, uint32_t *le
 static OPERATE_RET kv_storage_remove(const char *key)
 {
     int result = lfs_remove(&lfs, key);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    if (!strcmp(key, "UUID_TUYAOPEN") || !strcmp(key, "AUTHKEY_TUYAOPEN"))
+        PR_ERR("A100 KV authorization delete requested rc=%d", result);
+    else if (result != LFS_ERR_OK && result != LFS_ERR_NOENT)
+        PR_ERR("A100 KV remove failed rc=%d", result);
+#endif
 
     /* 契约（tal_kv.h）：键不存在视为成功 */
     return (LFS_ERR_OK == result || LFS_ERR_NOENT == result) ? OPRT_OK : OPRT_COM_ERROR;

@@ -121,6 +121,17 @@ OPERATE_RET ai_player_datasink_start(PLAYER_DATASINK handle, AI_PLAYER_SRC_E src
     return rt;
 }
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+uint32_t a100_sink_length(PLAYER_DATASINK handle)
+{
+#if defined(AI_PLAYER_DATASINK) && (AI_PLAYER_DATASINK & AI_PLAYER_DATASINK_URL)
+    extern uint32_t a100_url_length(void *handle);
+    DATASINK_CTX_T *ctx = (DATASINK_CTX_T *)handle;
+    if (ctx && ctx->sink == &g_datasink_url) return a100_url_length(ctx->priv);
+#endif
+    return 0;
+}
+#endif
 OPERATE_RET ai_player_datasink_stop(PLAYER_DATASINK handle)
 {
     DATASINK_CTX_T *ctx = (DATASINK_CTX_T *)handle;

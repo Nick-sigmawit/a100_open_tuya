@@ -32,6 +32,9 @@ OPERATE_RET ai_player_datasink_init(PLAYER_DATASINK *handle);
 OPERATE_RET ai_player_datasink_deinit(PLAYER_DATASINK handle);
 OPERATE_RET ai_player_datasink_start(PLAYER_DATASINK handle, AI_PLAYER_SRC_E src, char *value);
 OPERATE_RET ai_player_datasink_stop(PLAYER_DATASINK handle);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+uint32_t a100_sink_length(PLAYER_DATASINK handle);
+#endif
 OPERATE_RET ai_player_datasink_read(PLAYER_DATASINK handle, uint8_t *buf, uint32_t len, uint32_t *out_len); // OPRT_NOT_FOUND -- eof
 OPERATE_RET ai_player_datasink_feed(PLAYER_DATASINK handle, uint8_t *data, uint32_t len);
 

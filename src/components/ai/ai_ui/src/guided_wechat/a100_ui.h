@@ -4,6 +4,8 @@
 
 #define A100_SLEEP_KEY "a100_sleep_v1"
 void a100_ui_reset_failed(void);
+typedef enum { A100_AUTH_MISSING, A100_AUTH_READY, A100_AUTH_ERROR } a100_auth_state_t;
+a100_auth_state_t a100_auth_state(void);
 #define A100_DISPLAY_KEY "a100_display_v1"
 typedef struct {
     uint8_t brightness, animation, autoplay, seconds;

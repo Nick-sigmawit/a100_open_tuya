@@ -50,6 +50,8 @@
 #endif
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
 #include "a100_keys.h"
+#include "a100_ui.h"
+#include "a100_media.h"
 #endif
 #include "reset_netcfg.h"
 #if defined(ENABLE_COMP_AI_DISPLAY) && (ENABLE_COMP_AI_DISPLAY == 1)
@@ -194,7 +196,8 @@ void user_event_handler_on(tuya_iot_client_t *client, tuya_event_msg_t *event)
         tuya_reset_type_t reset_type = (tuya_reset_type_t)event->value.asInteger;
         PR_INFO("Device Reset:%d", reset_type);
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
-        a100_roles_reset();
+        if (a100_system_resetting()) a100_roles_reset();
+        a100_check_auth_kv("sdk-reset");
 #endif
 
 #if defined(ENABLE_COMP_AI_DISPLAY) && (ENABLE_COMP_AI_DISPLAY == 1)
@@ -208,8 +211,16 @@ void user_event_handler_on(tuya_iot_client_t *client, tuya_event_msg_t *event)
         PR_INFO("Device Reset Complete!");
 
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+        a100_check_auth_kv("sdk-complete");
         // The SDK has completed unbinding. Clear saved station credentials before reboot.
-        netmgr_conn_set(NETCONN_WIFI, NETCONN_CMD_RESET, NULL);
+        if (a100_identity_ready()) netmgr_conn_set(NETCONN_WIFI, NETCONN_CMD_RESET, NULL);
+        if (a100_pairing_only()) {
+            a100_check_auth_kv("key-complete");
+            a100_pairing_finish();
+            break; // SDK STATE_RESTART restarts the client only.
+        }
+        a100_check_auth_kv("before-reboot");
+        a100_media_prepare_restart();
 #endif
         // Restart the device
         tal_system_reset();
@@ -251,6 +262,50 @@ static const TAL_OTA_CBS_T s_ota_cbs = {
     .end_notify   = tkl_ota_end_notify,
 };
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+// Read only, before any OTP fallback can repopulate KV. Never log credential bytes.
+static int auth_record_status(const char *key, size_t min_len, size_t max_len)
+{
+    uint8_t *data = NULL;
+    size_t len = 0;
+    int rc = tal_kv_get(key, &data, &len);
+    if (rc == OPRT_OK && (!data || (len != min_len && len != max_len))) rc = OPRT_INVALID_PARM;
+    if (data) tal_kv_free(data);
+    return rc;
+}
+
+static unsigned auth_state = A100_AUTH_ERROR;
+
+a100_auth_state_t a100_auth_state(void)
+{
+    return (a100_auth_state_t)__atomic_load_n(&auth_state, __ATOMIC_ACQUIRE);
+}
+
+static void auth_cli_result(bool verified)
+{
+    if (!verified) {
+        __atomic_store_n(&auth_state, A100_AUTH_ERROR, __ATOMIC_RELEASE);
+        return;
+    }
+    tal_cli_echo("Authorization verified. Restarting...\r\n");
+    tal_system_sleep(1500);
+    a100_media_prepare_shutdown();
+    tal_system_reset();
+}
+
+void a100_check_auth_kv(const char *stage)
+{
+    int uuid_rc = auth_record_status("UUID_TUYAOPEN", 16, 20);
+    int key_rc = auth_record_status("AUTHKEY_TUYAOPEN", 32, 32);
+    if (!strcmp(stage, "boot") && uuid_rc == OPRT_NOT_FOUND && key_rc == OPRT_NOT_FOUND)
+        __atomic_store_n(&auth_state, A100_AUTH_MISSING, __ATOMIC_RELEASE);
+    PR_NOTICE("A100 KV auth stage=%s uuid_rc=%d key_rc=%d", stage, uuid_rc, key_rc);
+}
+
+static bool identity_ready;
+bool a100_identity_ready(void) { return identity_ready; }
+#endif
+
 void user_main(void)
 {
     int ret = OPRT_OK;
@@ -275,14 +330,29 @@ void user_main(void)
     PR_NOTICE("Platform board:      %s", PLATFORM_BOARD);
     PR_NOTICE("Platform commit-id:  %s", PLATFORM_COMMIT);
 
-    tal_kv_init(&(tal_kv_cfg_t){
+    tal_kv_cfg_t kv_cfg = {
         .seed = "vmlkasdh93dlvlcy",
         .key  = "dflfuap134ddlduq",
-    });
+    };
+    ret = tal_kv_init(&kv_cfg);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    if (ret != OPRT_OK) {
+        PR_ERR("A100 KV unavailable, retrying without erasing");
+        tal_system_sleep(300);
+        ret = tal_kv_init(&kv_cfg);
+    }
+    if (ret != OPRT_OK) {
+        PR_ERR("A100 KV unavailable, storage left intact; check flash and restart");
+        return;
+    }
+#endif
     tal_sw_timer_init();
     tal_workq_init();
     tal_time_service_init();
     tal_cli_init();
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    tuya_authorize_set_cli_result_cb(auth_cli_result);
+#endif
     tuya_authorize_init();
 
     /* Register before the cloud connection so OTA commands reach the platform. */
@@ -292,7 +362,23 @@ void user_main(void)
     reset_netconfig_start(); // A100 deep sleep uses reboot, never count it towards unbinding.
 #endif
 
-    if (OPRT_OK != tuya_authorize_read(&license)) {
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    a100_check_auth_kv("boot");
+#endif
+    ret = tuya_authorize_read(&license);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    if (ret != OPRT_OK) {
+        tal_system_sleep(300);
+        ret = tuya_authorize_read(&license);
+    }
+#if defined(A100_SAMPLE_UUID) || defined(A100_SAMPLE_AUTHKEY)
+    identity_ready = ret == OPRT_OK;
+#else
+    identity_ready = true;
+#endif
+    if (identity_ready) __atomic_store_n(&auth_state, A100_AUTH_READY, __ATOMIC_RELEASE);
+#endif
+    if (ret != OPRT_OK) {
         license.uuid    = TUYA_OPENSDK_UUID;
         license.authkey = TUYA_OPENSDK_AUTHKEY;
         PR_WARN("Replace the TUYA_OPENSDK_UUID and TUYA_OPENSDK_AUTHKEY contents, otherwise the demo cannot work.\n \
@@ -326,11 +412,20 @@ void user_main(void)
 #if defined(ENABLE_CELLULAR) && (ENABLE_CELLULAR == 1)
     type |= NETCONN_CELLULAR;
 #endif
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    // Keep local services and serial provisioning available without advertising a demo identity.
+    if (identity_ready) {
+#endif
     netmgr_init(type);
 #if defined(ENABLE_WIFI) && (ENABLE_WIFI == 1)
     netmgr_conn_set(NETCONN_WIFI, NETCONN_CMD_NETCFG, &(netcfg_args_t){.type = NETCFG_TUYA_BLE | NETCFG_TUYA_WIFI_AP});
 #endif
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    } else {
+        PR_ERR("A100 AUTH MISSING: BLE/AP disabled, restore original authorization via serial then reboot");
+    }
+#endif
     PR_DEBUG("tuya_iot_init success");
 
     ret = board_register_hardware();
@@ -364,6 +459,9 @@ void user_main(void)
     // Role KV may have been restored before the UI queue existed.
     if (ret == OPRT_OK) a100_roles_action(NULL, 0);
 #endif
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    if (!identity_ready) return;
+#endif
     /* Start tuya iot task */
     tuya_iot_start(&ai_client);
 
@@ -379,6 +477,9 @@ void user_main(void)
 
     for (;;) {
         /* Loop to receive packets, and handles client keepalive */
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+        a100_pairing_poll();
+#endif
         tuya_iot_yield(&ai_client);
     }
 }

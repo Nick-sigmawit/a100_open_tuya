@@ -8,5 +8,7 @@ typedef struct {
     unsigned size;
 } a100_font_data_t;
 
+// Nonblocking snapshot for the UI. Never run session cleanup on the LVGL thread.
+bool a100_font_busy(void);
 bool a100_font_request(uint8_t language);
 bool a100_font_take(a100_font_data_t *out);

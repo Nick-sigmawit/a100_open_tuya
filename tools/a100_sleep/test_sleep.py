@@ -11,6 +11,7 @@ class SleepTests(unittest.TestCase):
     def test_timeout_and_power_handoff(self):
         ui = (ROOT / "src/components/ai/ai_ui/src/guided_wechat/a100_ui.c").read_text()
         keys = (ROOT / "apps/tuya.ai/your_chat_bot/src/a100_keys.c").read_text()
+        uart = (ROOT / "apps/tuya.ai/your_chat_bot/src/a100_font_uart.c").read_text()
         source = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -40,7 +41,11 @@ static int tal_kv_get(const char *k, uint8_t **p,size_t *n) {
 #define tal_system_get_millisecond() now
 #define PR_NOTICE(...) ((void)0)
 #define a100_exit_chat() ((void)0)
-#define a100_finish_shutdown() (++shutdowns)
+#define a100_finish_shutdown() do { assert(font_access==FONT_BLOCKED); ++shutdowns; } while(0)
+static bool active, locked;
+static char reboot_token[9];
+#define a100_font_import_active() active
+#define tal_mutex_unlock(m) do { assert(locked); locked=false; } while(0)
 static void notify(const char *s) { assert(!strcmp(s,"Power off")); notices++; }
 static void ai_ui_notify_action(int id,uint8_t *p,unsigned n) {
     assert(id==AI_UI_ACT_A100_SLEEP && n==sizeof(generation));
@@ -50,6 +55,8 @@ static void ai_ui_notify_action(int id,uint8_t *p,unsigned n) {
         source += next(line for line in (ROOT / "src/components/ai/ai_ui/src/guided_wechat/a100_ui.h").read_text().splitlines(True)
                        if line.startswith("#define A100_SLEEP_KEY"))
         source += ui[ui.index("static const uint16_t sleep_minutes"):ui.index("static void option_click")]
+        source += uart[uart.index("enum { FONT_IDLE"):uart.index("bool a100_storage_is_ready")]
+        source += uart[uart.index("static void font_leave"):uart.index("static const char *font_command")]
         source += ui[ui.index("static void poll_sleep"):ui.index("static void tick(lv_timer_t *timer)\n{")]
         source += keys[keys.index("void a100_auto_sleep"):keys.index("static void on_key")]
         source += r'''
@@ -72,7 +79,27 @@ int main(void) {
         long_action=1; a100_auto_sleep(generation); long_action=0;
         assert(!shutdowns && !notices);
     }
-    a100_auto_sleep(generation); a100_auto_sleep(generation);
+    // Already queued timeout must not enter shutdown when import won the race.
+    font_access=FONT_WORKING;
+    a100_auto_sleep(generation);
+    assert(!long_action && !notices && !shutdowns && a100_font_busy());
+    saved=1; load_sleep(); touch=now;
+    active=locked=true; font_leave();
+    now+=300001; poll_sleep(); assert(!actions && a100_font_busy());
+    // A pending reboot also keeps sleep blocked after the last file.
+    active=false; reboot_token[0]='a'; locked=true; font_leave();
+    now+=300001; poll_sleep(); assert(!actions && a100_font_busy());
+    // Simulate release after cancellation or worker expiry without another packet.
+    reboot_token[0]=0; locked=true; font_leave();
+    assert(!a100_font_busy() && !a100_idle_current(generation));
+    a100_auto_sleep(generation); assert(!shutdowns);
+    poll_sleep(); now+=299999; poll_sleep(); assert(!actions);
+    now++; poll_sleep(); assert(actions==1);
+    assert(a100_font_block_import(true));
+    a100_auto_sleep(generation); assert(!shutdowns && !long_action && font_access==FONT_BLOCKED);
+    assert(a100_font_block_import(false));
+    a100_auto_sleep(generation); assert(font_access==FONT_IDLE);
+    a100_auto_sleep(generation);
     assert(shutdowns==1 && notices==1 && shutdown_at==now);
 }
 '''

@@ -40,13 +40,21 @@ typedef struct {uint8_t brightness,animation,autoplay,seconds;} a100_display_pre
 static int album_io=1,album_lock=1,removal,sink,batch_active,album_closed;
 static struct {unsigned count[2],latest,removed,revision;} state;
 static unsigned entries[]={2,4,5}, long_action;
+static int authorized=1,idle=1,paused;
+#define a100_check_auth_kv(stage) ((void)0)
+#define a100_identity_ready() authorized
+#define a100_power_pause() (paused=idle)
+#define a100_power_resume() (paused=0)
 static int blocked,failed,roles_deleted,reboot,wifi,activated=1,unbind,preferences,io_error;
 typedef int tuya_iot_client_t;
 typedef int OPERATE_RET;
-#define tuya_iot_client_get() (&activated)
+static int no_client,local_remove;
+#define tuya_iot_client_get() (no_client ? NULL : &activated)
 #define tuya_iot_activated(client) (*(client))
 #define tal_system_sleep(ms) ((void)0)
-#define tal_system_reset() (++reboot)
+static int prepared;
+#define a100_media_prepare_restart() (++prepared)
+#define tal_system_reset() do {assert(prepared==reboot+1); ++reboot;} while(0)
 #define ai_audio_player_stop(...) ((void)0)
 #define ai_audio_player_alert(...) ((void)0)
 #define netmgr_conn_set(...) (++wifi)
@@ -55,8 +63,12 @@ typedef int OPERATE_RET;
 enum { A100_ROLE_COUNT=4, MEDIA_COUNT=6, ITEMS=24, CURRENT_KEY=4 };
 static int slot_keys[]={0,1,2,3}, kv_lock=1, role_io=1, mounted=1;
 static unsigned resetting;
+static int rechecks;
+#define a100_media_recheck_on_pair() (++rechecks)
 #define a100_media_reset() ((void)0)
-#define tal_kv_del(key) (roles_deleted |= 1<<(key))
+static int delete_station(const char *key){assert(!strcmp(key,"netinfo"));wifi++;return 0;}
+static int delete_role(int key){roles_deleted |= 1<<key;return 0;}
+#define tal_kv_del(key) _Generic((key),char*:delete_station,default:delete_role)(key)
 void a100_roles_reset(void);
 #define a100_ui_reset_failed() (++failed)
 #define a100_media_prepare_shutdown() ((void)0)
@@ -79,18 +91,32 @@ static int tkl_fs_remove(const char *p){
 }
 void a100_clear_pairing(void);
 bool a100_system_resetting(void);
-static int tuya_iot_reset(int *client){
- unbind++;
+bool a100_pairing_only(void);
+void a100_pairing_finish(void);
+static int reset_events(int *client){
 """
-        c += events[events.index("        a100_roles_reset();"):].splitlines()[0]
+        c += events[events.index("        if (a100_system_resetting()) a100_roles_reset();"):].splitlines()[0]
         c += """
- wifi++;reboot++;return 0;
+ do {
+"""
+        start = events.index('        a100_check_auth_kv("sdk-complete");')
+        c += events[start:events.index("#endif",start)]
+        c += """
+ tal_system_reset();
+ } while (0);
+ return 0;
+}
+"""
+        c += """
+static int tuya_iot_reset(int *client){assert(authorized);unbind++;return reset_events(client);}
+static int tuya_iot_activated_data_remove(int *client){
+ assert(!authorized&&*client);local_remove++;*client=0;return reset_events(client);
 }
 """
         c += album[album.index("static void photo_path"):album.index("static unsigned base_index")]
         c += album[album.index("void a100_album_resume"):album.index("void a100_album_init")]
         c += roles[roles.index("void a100_roles_reset"):roles.index("OPERATE_RET a100_roles_init")]
-        c += media[media.index("static void path_for"):media.index("static bool relevant")]
+        c += media[media.index("static void path_for"):media.index("static int display_asset")]
         c += media[media.index("bool a100_media_purge_roles"):media.index("static void download_worker")]
         c += keys[keys.index("bool a100_system_resetting"):keys.index("void a100_finish_shutdown")]
         c += """
@@ -100,6 +126,10 @@ int main(void){
  make("font/cn.ttf");make("a100_roles/s0_0.bin");make("a100_roles/s3_5.bin");make(TEMP);
  make(CURRENT);make("album/00000004.bin");make("album/00000005.bin");make(STAGING);
  state.count[0]=2;state.count[1]=1;
+ authorized=0;long_action=3;a100_clear_pairing();assert(!paused&&!long_action&&!wifi&&!unbind);
+ blocked=1;a100_system_reset();assert(failed==1&&!paused&&!long_action&&!preferences&&!access(CURRENT,0));blocked=0;
+ authorized=1;idle=0;a100_system_reset();assert(failed==2&&!paused&&!long_action&&!preferences&&!access(CURRENT,0));
+ idle=1;failed=0;
  blocked=1;a100_system_reset();assert(failed==1&&!reboot&&!long_action);blocked=0;
  batch_active=1;a100_system_reset();assert(failed==2&&!reboot&&!blocked);batch_active=0;
  sink=1;a100_system_reset();assert(failed==3&&!reboot&&!blocked);sink=0;
@@ -111,11 +141,31 @@ int main(void){
  activated=blocked=long_action=album_closed=0;
  a100_system_reset();assert(reboot==2&&wifi==2&&unbind==1&&roles_deleted==31&&preferences==8);
  assert(access("a100_roles/s3_5.bin",0));
- resetting=roles_deleted=0;long_action=1;a100_clear_pairing();assert(roles_deleted==31);
+ resetting=roles_deleted=0;make("a100_roles/s3_5.bin");make(CURRENT);
+ long_action=3;a100_clear_pairing();
+ assert(!long_action&&!paused&&!roles_deleted&&wifi==3&&reboot==2&&unbind==1);
+ activated=1;long_action=3;a100_clear_pairing();
+ assert(paused&&pairing_queued&&a100_pairing_only()&&!roles_deleted);
+ a100_pairing_poll();a100_pairing_poll();
+ assert(rechecks==2&&!long_action&&!paused&&!roles_deleted&&wifi==4&&reboot==2&&unbind==2);
+ assert(!access("a100_roles/s3_5.bin",0)&&!access(CURRENT,0)&&preferences==8);
+ activated=0;
  resetting=roles_deleted=blocked=long_action=album_closed=0;
  make("a100_roles/s3_5.bin");io_error=2;
- a100_system_reset();assert(failed==5&&reboot==3&&!blocked&&!long_action);
- io_error=0;a100_system_reset();assert(reboot==4&&access("a100_roles/s3_5.bin",0));
+ a100_system_reset();assert(failed==5&&reboot==2&&!blocked&&!long_action);
+ io_error=0;a100_system_reset();assert(reboot==3&&access("a100_roles/s3_5.bin",0));
+ authorized=0;
+ for(int i=0;i<3;i++){
+  int starts=reboot,clears=wifi,prefs=preferences;
+  resetting=roles_deleted=blocked=long_action=album_closed=0;
+  no_client=i==0;activated=i==2;
+  state.count[0]=1;make(CURRENT);make("a100_roles/s3_5.bin");
+  a100_system_reset();
+  assert(reboot==starts+1&&wifi==clears+1&&unbind==2&&local_remove==(i==2));
+  assert(prepared==reboot);
+  assert(preferences==prefs+4&&roles_deleted==31&&access(CURRENT,0));
+  assert(access("a100_roles/s3_5.bin",0)&&!access("font/cn.ttf",0));
+ }
 }
 """
         with tempfile.TemporaryDirectory() as tmp:

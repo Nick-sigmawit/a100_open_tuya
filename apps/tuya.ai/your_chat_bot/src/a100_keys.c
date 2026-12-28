@@ -2,6 +2,7 @@
 
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
 #include "a100_keys.h"
+#include "a100_shake.h"
 #include "a100_ui.h"
 #include "ai_ui_locale.h"
 #include "a100_font_import.h"
@@ -58,14 +59,48 @@ bool a100_system_resetting(void)
     return __atomic_load_n(&long_action, __ATOMIC_ACQUIRE) == 2;
 }
 
+// Run SDK state changes between yields so a reconnect in progress cannot
+// overwrite the transition to STATE_RESET. The SDK then re-enters binding.
+static unsigned pairing_queued;
+
+bool a100_pairing_only(void)
+{
+    return __atomic_load_n(&long_action, __ATOMIC_ACQUIRE) == 3;
+}
+
+void a100_pairing_finish(void)
+{
+    a100_media_recheck_on_pair();
+    __atomic_store_n(&pairing_queued, 0, __ATOMIC_RELEASE);
+    a100_power_resume();
+    __atomic_store_n(&long_action, 0, __ATOMIC_RELEASE);
+    PR_NOTICE("A100 Wi-Fi cleared, keeping local resources, no reboot");
+}
+
+void a100_pairing_poll(void)
+{
+    if (!__atomic_exchange_n(&pairing_queued, 0, __ATOMIC_ACQ_REL)) return;
+    tuya_iot_client_t *client = tuya_iot_client_get();
+    if (!client || !tuya_iot_activated(client)) {
+        a100_pairing_finish();
+        return;
+    }
+    OPERATE_RET rc = tuya_iot_reset(client);
+    if (rc != OPRT_OK) PR_WARN("A100 cloud unbind rc=%d, local reset scheduled", rc);
+}
+
 static bool restore_preferences(void)
 {
     const a100_display_prefs_t display = {.brightness=50, .animation=0, .autoplay=1, .seconds=10};
     const uint8_t sleep_index = 2, chinese = '0';
-    return tal_kv_set(A100_DISPLAY_KEY, (const uint8_t *)&display, sizeof(display)) == OPRT_OK &&
-           tal_kv_set(A100_SLEEP_KEY, &sleep_index, 1) == OPRT_OK &&
-           tal_kv_set(AI_UI_LOCALE_KEY, &chinese, 1) == OPRT_OK &&
-           a100_save_chat_defaults() == OPRT_OK;
+    PR_NOTICE("A100 reset: display");
+    if (tal_kv_set(A100_DISPLAY_KEY, (const uint8_t *)&display, sizeof(display)) != OPRT_OK) return false;
+    PR_NOTICE("A100 reset: sleep");
+    if (tal_kv_set(A100_SLEEP_KEY, &sleep_index, 1) != OPRT_OK) return false;
+    PR_NOTICE("A100 reset: locale");
+    if (tal_kv_set(AI_UI_LOCALE_KEY, &chinese, 1) != OPRT_OK) return false;
+    PR_NOTICE("A100 reset: chat");
+    return a100_save_chat_defaults() == OPRT_OK;
 }
 
 void a100_system_reset(void)
@@ -75,16 +110,36 @@ void a100_system_reset(void)
         a100_ui_reset_failed();
         return;
     }
-    if (tuya_iot_client_get() && a100_font_block_import(true)) {
+    if (!a100_power_pause()) {
+        PR_ERR("A100 reset blocked: power task busy");
+    } else if ((!a100_identity_ready() || tuya_iot_client_get()) && a100_font_block_import(true)) {
+        a100_check_auth_kv("system-start");
         if (a100_album_clear()) {
             if (restore_preferences()) {
+                PR_NOTICE("A100 reset: roles");
                 a100_roles_reset();
                 if (a100_media_purge_roles()) {
                     PR_NOTICE("A100 system reset: preferences restored, album and roles cleared, keeping fonts");
-                    a100_clear_pairing();
-                    return;
+                    if (a100_identity_ready()) {
+                        a100_clear_pairing();
+                        return;
+                    }
+                    // No netmgr or IoT task runs without authorization. Clear only
+                    // the saved station record and any previous local activation.
+                    PR_NOTICE("A100 reset: local only, no authorization");
+                    tal_kv_del("netinfo");
+                    tuya_iot_client_t *client = tuya_iot_client_get();
+                    if (!client || !tuya_iot_activated(client)) {
+                        a100_media_prepare_restart();
+                        tal_system_reset();
+                        return;
+                    }
+                    // The SDK dispatches RESET_COMPLETE synchronously on success.
+                    if (tuya_iot_activated_data_remove(client) == OPRT_OK) return;
+                    PR_ERR("A100 reset: local activation removal failed");
+                } else {
+                    PR_ERR("A100 system reset: role file removal failed");
                 }
-                PR_ERR("A100 system reset: role file removal failed");
             } else {
                 PR_ERR("A100 system reset: preference write failed");
             }
@@ -92,12 +147,20 @@ void a100_system_reset(void)
         }
         a100_font_block_import(false);
     }
+    a100_power_resume();
     __atomic_store_n(&long_action, 0, __ATOMIC_RELEASE);
     a100_ui_reset_failed();
 }
 
 void a100_clear_pairing(void)
 {
+    if (!a100_system_resetting() && (!a100_identity_ready() || !a100_power_pause())) {
+        PR_ERR("A100 unbind blocked: missing authorization or power task busy");
+        __atomic_store_n(&long_action, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    a100_check_auth_kv(a100_system_resetting() ? "system-cleaned" : "key-unbind");
+    PR_NOTICE("A100 reset: unbind");
     // Run on the application action thread, outside the button scan callback.
     tal_system_sleep(100);
     ai_audio_player_stop(AI_AUDIO_PLAYER_ALL);
@@ -111,13 +174,27 @@ void a100_clear_pairing(void)
             a100_ui_reset_failed();
         }
         __atomic_store_n(&long_action, 0, __ATOMIC_RELEASE);
+        a100_power_resume();
         PR_ERR("A100 client not ready");
+        return;
+    }
+    if (a100_pairing_only()) {
+        if (tuya_iot_activated(client)) {
+            __atomic_store_n(&pairing_queued, 1, __ATOMIC_RELEASE);
+        } else {
+            // Already waiting for a token. Leave the existing BLE/AP session running.
+            netmgr_conn_set(NETCONN_WIFI, NETCONN_CMD_RESET, NULL);
+            a100_check_auth_kv("key-inactive");
+            a100_pairing_finish();
+        }
         return;
     }
     if (!tuya_iot_activated(client)) {
         a100_roles_reset();
         // An inactive SDK client does not emit TUYA_EVENT_RESET_COMPLETE.
         netmgr_conn_set(NETCONN_WIFI, NETCONN_CMD_RESET, NULL);
+        a100_check_auth_kv("inactive-reboot");
+        a100_media_prepare_restart();
         tal_system_reset();
         return;
     }
@@ -146,6 +223,7 @@ void a100_finish_shutdown(void)
         return;
     }
 
+    a100_shake_suspend(true);
     a100_media_prepare_shutdown();
     PR_NOTICE("A100 deep sleep, wake GPIO46 rising");
     TDL_DISP_HANDLE_T display = tdl_disp_find_dev(DISPLAY_NAME);
@@ -154,6 +232,7 @@ void a100_finish_shutdown(void)
     }
     // T5AI stores wake parameters and resets into deep sleep.
     tkl_cpu_sleep_mode_set(1, TUYA_CPU_DEEP_SLEEP);
+    a100_shake_suspend(false);
     if (display) {
         tdl_disp_set_brightness(display, DISPLAY_DEFAULT_BRIGHTNESS);
     }
@@ -169,7 +248,11 @@ void a100_auto_sleep(uint32_t generation)
     unsigned expected = 0;
     if (!__atomic_compare_exchange_n(&long_action, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return;
-    if (!a100_idle_current(generation)) {
+    // Reserve the same gate as reset, including the 1.6 s shutdown animation.
+    // A transfer which started after the UI queued sleep takes precedence.
+    bool reserved = a100_font_block_import(true);
+    if (!reserved || !a100_idle_current(generation)) {
+        if (reserved) a100_font_block_import(false);
         __atomic_store_n(&long_action, 0, __ATOMIC_RELEASE);
         return;
     }
@@ -178,6 +261,8 @@ void a100_auto_sleep(uint32_t generation)
     shutdown_at = tal_system_get_millisecond();
     notify("Power off");
     a100_finish_shutdown();
+    // A successful deep sleep resets the chip. Release on setup failure/return.
+    a100_font_block_import(false);
 }
 
 static void on_key(char *name, TDL_BUTTON_TOUCH_EVENT_E event, void *arg)
@@ -202,7 +287,9 @@ static void on_key(char *name, TDL_BUTTON_TOUCH_EVENT_E event, void *arg)
             return;
         }
         key->held = true;
-        __atomic_store_n(&long_action, 1, __ATOMIC_RELEASE);
+        unsigned expected = 0;
+        if (!__atomic_compare_exchange_n(&long_action, &expected, key == &power ? 1 : 3,
+                                         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
         a100_exit_chat();
         if (key == &power) {
             notify("Power off");

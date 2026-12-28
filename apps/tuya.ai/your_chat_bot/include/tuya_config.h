@@ -39,9 +39,11 @@
 #endif
 
 #ifndef TUYA_OPENSDK_UUID
+#define A100_SAMPLE_UUID 1
 #define TUYA_OPENSDK_UUID      "uuidxxxxxxxxxxxxxxxx"                    // Please change the correct uuid
 #endif
 #ifndef TUYA_OPENSDK_AUTHKEY
+#define A100_SAMPLE_AUTHKEY 1
 #define TUYA_OPENSDK_AUTHKEY   "keyxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"        // Please change the correct authkey
 #endif
 

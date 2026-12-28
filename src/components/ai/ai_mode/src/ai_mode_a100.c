@@ -7,6 +7,7 @@
 #include "ai_audio_player.h"
 #include "ai_manage_mode.h"
 #include "ai_mode_a100.h"
+#include "ai_ui_manage.h"
 
 #define CHAT_IDLE_MS 30000u
 
@@ -17,7 +18,7 @@ static AI_MODE_STATE_E shown = AI_MODE_STATE_INVALID;
 static uint32_t since;
 static unsigned pending;
 enum { NONE, ENTER, EXIT_CHAT };
-static bool capturing;
+static bool capturing, waiting;
 
 static AI_MODE_STATE_E state(void)
 {
@@ -109,7 +110,7 @@ static OPERATE_RET vad(AI_AUDIO_VAD_STATE_E flag)
 {
     AI_MODE_STATE_E s = state();
     if (flag == AI_AUDIO_VAD_START) {
-        if (s == AI_MODE_STATE_IDLE || !tuya_ai_agent_is_ready() ||
+        if (__atomic_load_n(&waiting, __ATOMIC_ACQUIRE) || s == AI_MODE_STATE_IDLE || !tuya_ai_agent_is_ready() ||
             __atomic_load_n(&capturing, __ATOMIC_ACQUIRE) ||
             (s != AI_MODE_STATE_LISTEN && !free_mode()) ||
             !transition(s, AI_MODE_STATE_LISTEN)) {
@@ -143,48 +144,84 @@ static void stop_turn(void)
     ai_audio_input_reset();
 }
 
+// A background URL has its own transport. Do not tear it down during
+// agent reconnect. The player still owns EOF, read errors and stop events.
+static const char *exit_reason(unsigned cmd, AI_MODE_STATE_E s, uint32_t now)
+{
+    static bool keeping_music;
+    if (cmd == EXIT_CHAT || s == AI_MODE_STATE_IDLE) {
+        keeping_music = false;
+        return cmd == EXIT_CHAT ? "request" : NULL;
+    }
+    if (!tuya_ai_agent_is_ready()) {
+        if (!a100_music_playing()) {
+            keeping_music = false;
+            return "ai_not_ready";
+        }
+        if (!keeping_music) PR_NOTICE("A100 music keep BG during AI reconnect");
+        keeping_music = true;
+        return NULL;
+    }
+    if (keeping_music) {
+        PR_NOTICE("A100 music AI ready again");
+        keeping_music = false;
+    }
+    if (s == shown && (uint32_t)(now - since) >= CHAT_IDLE_MS &&
+        !__atomic_load_n(&capturing, __ATOMIC_ACQUIRE) && !ai_audio_player_is_playing())
+        return "idle_timeout";
+    return NULL;
+}
+
 static OPERATE_RET run(void *args)
 {
     unsigned cmd = __atomic_exchange_n(&pending, NONE, __ATOMIC_ACQ_REL);
     uint32_t now = tal_system_get_millisecond();
     AI_MODE_STATE_E s = state();
-    // MQTT can be online before the speech service is ready. Show the panda
-    // immediately, but open the microphone only once the service can accept input.
-    static bool waiting;
+    // MQTT may be online before the speech connection is ready. Never
+    // advertise listening or upload a partial utterance during setup.
     if (cmd == ENTER) {
         a100_volume_chat_set(true);
-    }
-    if (cmd == ENTER && !tuya_ai_agent_is_ready()) {
-        waiting = true;
-        since = now;
-        __atomic_store_n(&phase, AI_MODE_STATE_LISTEN, __ATOMIC_RELEASE);
-        shown = AI_MODE_STATE_LISTEN;
-        ai_user_event_notify(AI_USER_EVT_MODE_STATE_UPDATE, (void *)(uintptr_t)shown);
-        return OPRT_OK;
-    }
-    if (waiting) {
-        if (cmd == EXIT_CHAT || s == AI_MODE_STATE_IDLE || (uint32_t)(now - since) >= 5000u) {
-            cmd = EXIT_CHAT;
-        } else if (!tuya_ai_agent_is_ready()) {
+        if (!tuya_ai_agent_is_ready()) {
+            __atomic_store_n(&waiting, true, __ATOMIC_RELEASE);
+            since = now;
+            __atomic_store_n(&phase, AI_MODE_STATE_LISTEN, __ATOMIC_RELEASE);
+            shown = AI_MODE_STATE_LISTEN;
+            uint8_t display = 4;
+            ai_ui_disp_msg(AI_UI_DISP_CHAT_STATE, &display, sizeof(display));
+            PR_NOTICE("A100 voice awaiting AI service");
             return OPRT_OK;
-        } else {
-            cmd = ENTER;
         }
-        waiting = false;
     }
-    if (cmd == ENTER && tuya_ai_agent_is_ready()) {
+    if (__atomic_load_n(&waiting, __ATOMIC_ACQUIRE)) {
+        if (cmd == EXIT_CHAT || s == AI_MODE_STATE_IDLE) {
+            cmd = EXIT_CHAT;
+        } else if (tuya_ai_agent_is_ready()) {
+            PR_NOTICE("A100 voice ready after %u ms", (unsigned)(now - since));
+            cmd = ENTER;
+        } else if ((uint32_t)(now - since) >= CHAT_IDLE_MS) {
+            PR_NOTICE("A100 voice service timeout");
+            cmd = EXIT_CHAT;
+        } else {
+            return OPRT_OK;
+        }
+        __atomic_store_n(&phase, AI_MODE_STATE_IDLE, __ATOMIC_RELEASE);
+        __atomic_store_n(&waiting, false, __ATOMIC_RELEASE);
+    }
+    if (cmd == ENTER) {
         __atomic_store_n(&phase, AI_MODE_STATE_IDLE, __ATOMIC_RELEASE);
         stop_turn();
         if (__atomic_load_n(&pending, __ATOMIC_ACQUIRE) != EXIT_CHAT) {
             transition(AI_MODE_STATE_IDLE, AI_MODE_STATE_LISTEN);
         }
         shown = AI_MODE_STATE_INVALID;
-    } else if (cmd == EXIT_CHAT || (s != AI_MODE_STATE_IDLE &&
-               (!tuya_ai_agent_is_ready() || (s == shown && (uint32_t)(now - since) >= CHAT_IDLE_MS &&
-                !__atomic_load_n(&capturing, __ATOMIC_ACQUIRE) && !ai_audio_player_is_playing())))) {
-        __atomic_store_n(&phase, AI_MODE_STATE_IDLE, __ATOMIC_RELEASE);
-        stop_turn();
-        a100_volume_chat_set(false);
+    } else {
+        const char *reason = exit_reason(cmd, s, now);
+        if (reason) {
+            PR_NOTICE("A100 voice exit reason=%s state=%d stateMs=%u", reason, s, (unsigned)(now - since));
+            __atomic_store_n(&phase, AI_MODE_STATE_IDLE, __ATOMIC_RELEASE);
+            stop_turn();
+            a100_volume_chat_set(false);
+        }
     }
     s = state();
     if (s == AI_MODE_STATE_IDLE) {

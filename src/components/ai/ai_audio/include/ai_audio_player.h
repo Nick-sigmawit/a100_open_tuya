@@ -196,6 +196,10 @@ OPERATE_RET ai_audio_player_set_replay(bool is_music_replay);
 @return uint8_t Returns TRUE if playing, FALSE otherwise
 */
 uint8_t ai_audio_player_is_playing(void);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+/* Only the background player, excluding speech, cues and paused tracks. */
+uint8_t a100_music_playing(void);
+#endif
 
 /**
 @brief Play alert audio

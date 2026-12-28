@@ -41,6 +41,10 @@ extern "C" {
  */
 OPERATE_RET tuya_authorize_init(void);
 
+/* Optional, register before init. Only explicit CLI KV writes invoke this
+ * callback, after the readback check and serial response. */
+void tuya_authorize_set_cli_result_cb(void (*cb)(bool verified));
+
 /**
  * @brief Save authorization information to KV
  *

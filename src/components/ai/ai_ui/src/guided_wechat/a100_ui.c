@@ -422,12 +422,30 @@ static void quick_battery(void)
     }
 }
 
+static lv_obj_t *carousel_buttons[2];
+
+static void select_carousel(bool animation)
+{
+    if (ui.animation == animation) return;
+    ui.animation = animation;
+    save_display();
+    // Reflect an incoming App upload without rebuilding sliders during a drag.
+    for (int i = 0; i < 2; ++i) {
+        lv_obj_t *button = carousel_buttons[i];
+        if (!button) continue;
+        bool active = i == animation;
+        lv_obj_set_style_bg_color(button, lv_color_hex(active ? WHITE : SLATE), 0);
+        lv_obj_set_style_text_color(lv_obj_get_child(button, 0), lv_color_hex(active ? 0 : WHITE), 0);
+    }
+}
+
 static void shortcuts(void)
 {
     image_at(&art_arrow_alpha, 147, 22);
     for (int i = 0; i < 2; ++i) {
         bool active = i == ui.animation;
         lv_obj_t *btn = box(ui.panel, 120, 52, 64, active ? WHITE : SLATE);
+        carousel_buttons[i] = btn;
         lv_obj_set_style_radius(btn, 32, 0);
         lv_obj_align(btn, LV_ALIGN_TOP_LEFT, 30 + i * 158, 64);
         label(btn, i ? TR("动画", "Animations", "동화상", "アニメーション") : TR("图片", "Pictures", "사진", "画像"), 118, 0, active ? 0 : WHITE);
@@ -852,6 +870,15 @@ static void refresh_about_memory(void)
     lv_label_set_text(ui.about_memory, value);
 }
 
+static const char *auth_text(void)
+{
+    switch (a100_auth_state()) {
+    case A100_AUTH_READY: return TR("已授权", "Authorized", "인증 완료", "認証済み");
+    case A100_AUTH_MISSING: return TR("未授权", "Not authorized", "미인증", "未認証");
+    default: return TR("授权异常", "Auth error", "인증 오류", "認証エラー");
+    }
+}
+
 static void about(void)
 {
     base_text_at(TR("关于", "About", "정보", "情報"), 39, 184);
@@ -867,6 +894,7 @@ static void about(void)
         {TR("产品名称", "Product Name", "기기명", "製品名"), "POKI"},
         {TR("型号", "Model Name", "모델명", "型番"), "A100"},
         {TR("固件版本", "Firmware Version", "버전", "ファームウェア"), "V" PROJECT_VERSION},
+        {TR("授权状态", "Authorization", "인증 상태", "認証状態"), auth_text()},
         {TR("内存", "Memory", "메모리", "メモリ"), memory},
         {TR("图片总数", "Pictures Total", "사진 (개)", "画像数"), counts[0]},
         {TR("动画总数", "Animations Total", "동화상 (개)", "アニメーション数"), counts[1]},
@@ -1042,7 +1070,18 @@ static void album_poll(void)
     if (fresh.revision != album.revision) {
         bool changed = gallery() && (fresh.count[animated_group()] != album.count[animated_group()] ||
                                      (deleting_id && fresh.removed == deleting_id && !fresh.failed));
-        bool appended = fresh.latest && fresh.latest != album.latest;
+        // Only a validated, committed App transfer changes latest. Boot scans and
+        // deletions must not undo a manual selection.
+        if (fresh.latest && fresh.latest != album.latest) {
+            bool gif = (fresh.latest & 1u) != 0;
+            if (fresh.count[gif] && a100_album_at(gif, fresh.count[gif] - 1) == fresh.latest) {
+                // Same-group appends keep the current frame, timer and prefetch.
+                if (page() == HOME)
+                    changed = ui.animation != gif || !album.count[gif] || fresh.count[gif] <= album.count[gif];
+                select_carousel(gif);
+                PR_NOTICE("A100 carousel app id=%u animation=%d", fresh.latest, gif);
+            }
+        }
         album = fresh;
         if (deleting_id && fresh.removed == deleting_id) {
             deleting_id = 0;
@@ -1053,8 +1092,6 @@ static void album_poll(void)
         }
         if (page() == ABOUT) ui.dirty = true;
         if (changed && !ui.dirty) {
-            if (page() == HOME && appended && (fresh.latest & 1) == ui.animation)
-                album_pos[ui.animation] = fresh.count[ui.animation] - 1;
             album_select(0);
         }
     }
@@ -1082,6 +1119,7 @@ static void clear_panel(void)
     ui.battery = ui.battery_unknown = NULL;
     ui.wifi_icon = ui.wifi_text = NULL;
     ui.frame = ui.volume_bar = ui.volume_text = ui.about_ip = ui.about_memory = NULL;
+    carousel_buttons[0] = carousel_buttons[1] = NULL;
     lv_obj_clean(ui.panel);
     role_placeholder = NULL;
     panda_visible = false;
@@ -1116,8 +1154,80 @@ static void chat_hint(void)
     lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -20);
 }
 
+static lv_obj_t *full_frame(lv_obj_t *parent, a100_media_t *image, lv_image_dsc_t *descriptor)
+{
+    *descriptor = (lv_image_dsc_t){
+        .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_ARGB8888,
+                   .w = image->width, .h = image->height, .stride = image->width * 4},
+        .data = (const uint8_t *)image->pixels, .data_size = image->width * image->height * 4,
+    };
+    lv_obj_t *widget = lv_image_create(parent);
+    lv_image_set_src(widget, descriptor);
+    unsigned shorter = image->width < image->height ? image->width : image->height;
+    // Center-crop both the role preview and chat without stretching.
+    unsigned scale = (360u * 256 + shorter - 1) / shorter;
+    lv_image_set_scale(widget, scale);
+    lv_obj_center(widget);
+    lv_obj_remove_flag(widget, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    return widget;
+}
+
+static struct {
+    lv_obj_t *layer, *widget;
+    a100_media_t *image;
+    lv_image_dsc_t descriptor;
+    unsigned slot;
+    uint32_t started, next;
+} shake;
+
+static void close_shake(void)
+{
+    if (!shake.layer) return;
+    lv_obj_delete(shake.layer);
+    lv_image_cache_drop(&shake.descriptor);
+    a100_media_free(shake.image);
+    shake.image = NULL;
+    shake.layer = shake.widget = NULL;
+}
+
+static void shake_tick(void)
+{
+    unsigned slot = 0;
+    a100_media_t *image = a100_shake_take(&slot);
+    bool allowed = !ui.chat && page() != TALK && page() != POWER && !reset_in_progress &&
+                   role_present(roles.current);
+    if (shake.layer && (!allowed || roles.current != shake.slot || lv_tick_elaps(shake.started) >= 5000))
+        close_shake();
+    if (image && (!allowed || slot != roles.current)) {
+        a100_media_free(image);
+        return;
+    }
+    if (image) {
+        close_shake();
+        shake.image = image;
+        shake.slot = slot;
+        shake.layer = box(lv_screen_active(), 360, 360, 0, 0x221a15);
+        lv_obj_set_style_bg_opa(shake.layer, LV_OPA_80, 0);
+        lv_obj_add_flag(shake.layer, LV_OBJ_FLAG_CLICKABLE);
+        shake.widget = full_frame(shake.layer, image, &shake.descriptor);
+        shake.started = lv_tick_get();
+        shake.next = shake.started + 100;
+        a100_idle_activity();
+        a100_shake_sound();
+        PR_NOTICE("A100 shake play slot=%u", slot + 1);
+    } else if (shake.layer && (int32_t)(lv_tick_get() - shake.next) >= 0) {
+        int delay = a100_media_next(shake.image);
+        if (delay <= 0) { close_shake(); return; }
+        shake.next = lv_tick_get() + delay;
+        lv_image_cache_drop(&shake.descriptor);
+        lv_obj_invalidate(shake.widget);
+    }
+}
+
 static void update_role_image(void)
 {
+    if (page() == TALK && ui.chat == 4) return;
+    if (page() == ROLE && !ui.online) return;
     if (page() != ROLE && page() != TALK && !gallery()) return;
     bool missing = false;
     a100_media_t *image = prefetched_id ? NULL : a100_media_take(&missing);
@@ -1138,6 +1248,10 @@ static void update_role_image(void)
         } else if (role_placeholder) {
             if (role_widget) lv_obj_delete(role_widget);
             release_role_image();
+            bool loading = a100_preview_configured(preview);
+            lv_label_set_text(role_placeholder, loading ?
+                TR("加载中...", "Loading...", "로딩 중...", "読み込み中...") :
+                TR("暂无图片", "No image", "사진 없음", "画像なし"));
             lv_obj_remove_flag(role_placeholder, LV_OBJ_FLAG_HIDDEN);
         }
         return;
@@ -1159,19 +1273,7 @@ static void update_role_image(void)
             if (role_placeholder) lv_obj_add_flag(role_placeholder, LV_OBJ_FLAG_HIDDEN);
         }
         role_image = image;
-        role_descriptor = (lv_image_dsc_t){
-            .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_ARGB8888,
-                       .w = image->width, .h = image->height, .stride = image->width * 4},
-            .data = (const uint8_t *)image->pixels, .data_size = image->width * image->height * 4,
-        };
-        role_widget = lv_image_create(ui.panel);
-        lv_image_set_src(role_widget, &role_descriptor);
-        unsigned shorter = image->width < image->height ? image->width : image->height;
-        // Center-crop both the role preview and chat without stretching.
-        unsigned scale = (360u * 256 + shorter - 1) / shorter;
-        lv_image_set_scale(role_widget, scale);
-        lv_obj_center(role_widget);
-        lv_obj_remove_flag(role_widget, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+        role_widget = full_frame(ui.panel, image, &role_descriptor);
         lv_obj_move_to_index(role_widget, 0);
         next_frame = lv_tick_get() + 100;
     } else if (role_image && role_image->animation && (int32_t)(lv_tick_get() - next_frame) >= 0) {
@@ -1217,7 +1319,7 @@ static void role_picker(void)
     }
 
     a100_media_request(preview, MEDIA_PREVIEW);
-    role_placeholder = label(ui.panel, TR("暂无图片", "No image", "사진 없음", "画像なし"), 190, 0, 0x9c9c9c);
+    role_placeholder = label(ui.panel, "", 190, 0, 0x9c9c9c);
     lv_obj_add_flag(role_placeholder, LV_OBJ_FLAG_HIDDEN);
     media_pending = true;
     bool current = preview == roles.current;
@@ -1231,6 +1333,7 @@ static void role_picker(void)
 
 static void role_tap(int x, int y)
 {
+    if (!ui.online) return;
     if (!roles.occupied) {
         if (y >= 306) back();
         return;
@@ -1256,14 +1359,14 @@ static void draw(void)
     static page_t previous_page;
     bool same_page = previous_page == p;
     previous_page = p;
-    if (same_page && p == ROLE && role_image && role_present(preview)) {
+    if (same_page && p == ROLE && ui.online && role_image && role_present(preview)) {
         // Child zero is the current full-screen image. Replace only the controls.
         while (lv_obj_get_child_count(ui.panel) > 1)
             lv_obj_delete(lv_obj_get_child(ui.panel, -1));
         role_picker();
         return;
     }
-    if (same_page && p == TALK) {
+    if (same_page && p == TALK && ui.chat != 4) {
         request_chat();
         return;
     }
@@ -1282,6 +1385,11 @@ static void draw(void)
     }
     clear_panel();
     a100_media_request(-1, -1);
+    if (p == ROLE && !ui.online) {
+        lv_obj_set_style_bg_color(ui.panel, lv_color_hex(WHITE), 0);
+        image_at(&art_wifi_dis_large, 127, 127);
+        return;
+    }
     uint32_t bg = (p == TALK || p == GUIDE || p == NO_NETWORK) ? WHITE : 0;
     lv_obj_set_style_bg_color(ui.panel, lv_color_hex(bg), 0);
     switch (p) {
@@ -1301,6 +1409,10 @@ static void draw(void)
     case HOME: // Handled before clearing the outgoing scene.
         return;
     case TALK:
+        if (ui.chat == 4) {
+            label(ui.panel, TR("语音连接中…", "Connecting to voice…", "음성 연결 중…", "音声接続中…"), 310, 0, 0x303030);
+            return;
+        }
         request_chat();
         return;
     case SETTINGS:
@@ -1359,8 +1471,7 @@ static void tap(int x, int y)
             if (ui.animation == (x >= 188)) {
                 return;
             }
-            ui.animation = x >= 188;
-            save_display();
+            select_carousel(x >= 188);
             if (ui.chat) {
                 ai_ui_notify_action(AI_UI_ACT_EXIT_CHAT, NULL, 0);
             }
@@ -1444,7 +1555,7 @@ static void touch(lv_event_t *event)
         return;
     }
     if (page() == ROLE && abs(dx) >= 48 && abs(dx) > abs(dy)) {
-        browse_role(dx < 0 ? 1 : -1);
+        if (ui.online) browse_role(dx < 0 ? 1 : -1);
         return;
     }
     if (page() == CHEER) {
@@ -1495,6 +1606,13 @@ static void refresh_network(void)
         } else if (online && !ui.online && ui.chat && !ui.depth) {
             push(TALK);
         }
+    }
+    if (page() == ROLE && online != ui.online) {
+        if (online) {
+            focus_role();
+            ai_ui_notify_action(AI_UI_ACT_A100_ROLE, NULL, 0);
+        }
+        ui.dirty = true;
     }
     ui.online = online;
     refresh_about_ip();
@@ -1622,7 +1740,7 @@ static void poll_sleep(void)
     uint32_t generation = __atomic_load_n(&idle_generation, __ATOMIC_RELAXED);
     uint32_t delay = sleep_minutes[sleep_index] * 60000u;
     if (!delay || page() == POWER || ui.chat || pending_language || (page() == ROLE && roles.status == ROLE_SWITCHING) ||
-        deleting_id || generation != idle_seen) {
+        deleting_id || a100_font_busy() || generation != idle_seen) {
         idle_since = lv_tick_get();
         idle_seen = generation;
         return;
@@ -1639,7 +1757,7 @@ static void tick(lv_timer_t *timer)
     service_language();
     charger_tick();
     if (lv_display_get_inactive_time(NULL) < 60) a100_idle_activity();
-    if (lv_tick_elaps(ui.poll_at) >= 500) {
+    if ((page() == ROLE && ui.dirty) || lv_tick_elaps(ui.poll_at) >= 500) {
         ui.poll_at = lv_tick_get();
         poll_sleep();
         refresh_about_memory();
@@ -1670,7 +1788,8 @@ static void tick(lv_timer_t *timer)
     if (ui.dirty) {
         draw();
     }
-    update_role_image();
+    shake_tick();
+    if (!shake.layer) update_role_image();
     if (page() == CHEER && ui.cheer_mode) {
         cheer_refresh();
     }

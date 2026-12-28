@@ -8,6 +8,9 @@
  */
 #include "app_battery.h"
 #include "app_dp.h"
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+#include "a100_keys.h"
+#endif
 
 #include "tal_api.h"
 #include "tdl_power_manage.h"
@@ -60,6 +63,25 @@ static void __battery_refresh(bool sample_battery)
 }
 
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+// A reset must not overlap an ADC mailbox transaction.
+static unsigned power_paused, power_busy;
+
+bool a100_power_pause(void)
+{
+    __atomic_store_n(&power_paused, 1, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < 100; ++i) {
+        if (!__atomic_load_n(&power_busy, __ATOMIC_SEQ_CST)) return true;
+        tal_system_sleep(10);
+    }
+    __atomic_store_n(&power_paused, 0, __ATOMIC_SEQ_CST);
+    return false;
+}
+
+void a100_power_resume(void)
+{
+    __atomic_store_n(&power_paused, 0, __ATOMIC_SEQ_CST);
+}
+
 // ADC and debounce sleep, and publishing can block. Keep all three off the timer/IRQ path.
 static void a100_power_task(void *arg)
 {
@@ -69,8 +91,12 @@ static void a100_power_task(void *arg)
     for (;;) {
         uint32_t now = tal_system_get_millisecond();
         bool sample_battery = now - last_adc >= BATTERY_POLL_MS;
-        if (sample_battery) last_adc = now;
-        __battery_refresh(sample_battery);
+        __atomic_store_n(&power_busy, 1, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&power_paused, __ATOMIC_SEQ_CST)) {
+            if (sample_battery) last_adc = now;
+            __battery_refresh(sample_battery);
+        }
+        __atomic_store_n(&power_busy, 0, __ATOMIC_SEQ_CST);
         uint32_t elapsed = (uint32_t)tal_system_get_millisecond() - now;
         tal_system_sleep(elapsed < CHARGER_POLL_MS ? CHARGER_POLL_MS - elapsed : 1);
     }

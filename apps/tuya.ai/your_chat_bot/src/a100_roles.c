@@ -154,12 +154,22 @@ static void restore(void)
 
 // The first byte records an unacknowledged local selection. A panel selection
 // never generates an echo, including after reboot or reconnect.
+// Worker-owned. Only defer retries of the same value, never a new selection.
+static uint32_t current_failed_ms, current_delay_ms;
+
 static void persist_current(void)
 {
     char record[sizeof(current) + 1];
     record[0] = pending_report ? '1' : '0';
     strcpy(record + 1, current);
     dirty_current = !write_record(CURRENT_KEY, record);
+    if (!dirty_current) {
+        current_delay_ms = 0;
+    } else {
+        current_failed_ms = (uint32_t)tal_system_get_millisecond();
+        if (!current_delay_ms) current_delay_ms = 5000u;
+        else current_delay_ms = current_delay_ms < 15000u ? current_delay_ms * 2u : 30000u;
+    }
 }
 
 // MQTT callbacks run outside the role worker. Only the matching PUBACK may
@@ -295,6 +305,7 @@ static uint8_t select_role(a100_role_pick_t pick)
     strcpy(current, target);
     ++revision;
     pending_report = true;
+    current_delay_ms = 0;
     dirty_current = true;
     sync_current();
     return role_status();
@@ -321,7 +332,9 @@ static void role_worker(void *arg)
             }
         }
         uint32_t now = tal_system_get_millisecond();
-        if ((dirty_current || pending_report) && now - last_retry >= 5000u &&
+        bool due = dirty_current ? now - current_failed_ms >= current_delay_ms :
+                                   pending_report && now - last_retry >= 5000u;
+        if (due &&
             !__atomic_load_n(&resetting, __ATOMIC_ACQUIRE)) {
             last_retry = now;
             sync_current();

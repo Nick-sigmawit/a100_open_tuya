@@ -341,6 +341,13 @@ uint8_t ai_audio_player_is_playing(void)
     return FALSE;
 }
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+uint8_t a100_music_playing(void)
+{
+    return tuya_ai_player_get_state(__s_music_player) == AI_PLAYER_PLAYING;
+}
+#endif
+
 /**
 @brief Play music from playlist
 @param music Pointer to music structure containing playlist

@@ -31,6 +31,10 @@ typedef struct {
     TUYA_GPIO_NUM_E  rst_pin;
     TUYA_GPIO_NUM_E  intr_pin;
     TDD_TP_I2C_CFG_T i2c_cfg;
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    uint32_t retry_at;
+    bool recover;
+#endif
 } TDD_TP_INFO_T;
 
 /***********************************************************
@@ -93,7 +97,10 @@ static OPERATE_RET __tdd_i2c_cst816x_open(TDD_TP_DEV_HANDLE_T device)
     PR_DEBUG("Tp Chip id: 0x%08x\r\n", chip_id);
 
     tmp = 0x01;
-    tdd_tp_i2c_port_write(info->i2c_cfg.port, CST816_ADDR, REG_DIS_AUTOSLEEP, 1, &tmp, 1);
+    rt = tdd_tp_i2c_port_write(info->i2c_cfg.port, CST816_ADDR, REG_DIS_AUTOSLEEP, 1, &tmp, 1);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    if (rt != OPRT_OK) return rt;
+#endif
 
     if(info->intr_pin < TUYA_GPIO_NUM_MAX) {
         TUYA_GPIO_BASE_CFG_T gpio_cfg;
@@ -131,7 +138,33 @@ static OPERATE_RET __tdd_i2c_cst816x_read(TDD_TP_DEV_HANDLE_T device, uint8_t ma
         }
     }
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    *point_num = 0;
+    if (info->recover) {
+        if ((int32_t)(tal_system_get_millisecond() - info->retry_at) < 0) return OPRT_OK;
+        // Serialized by the TDL device mutex. Restore the controller, touch
+        // reset pin and polling mode without resetting the display or MCU.
+        tkl_i2c_deinit(info->i2c_cfg.port);
+        rt = __tdd_i2c_cst816x_open(device);
+        if (rt != OPRT_OK) {
+            info->retry_at = tal_system_get_millisecond() + 1000;
+            return rt;
+        }
+    }
+    rt = tdd_tp_i2c_port_read(info->i2c_cfg.port, CST816_ADDR, REG_STATUS, 1, buf, sizeof(buf));
+    if (rt != OPRT_OK) {
+        if (!info->recover) PR_WARN("A100 touch I2C fault rc=%d", rt);
+        info->retry_at = tal_system_get_millisecond() + (info->recover ? 1000 : 0);
+        info->recover = true;
+        return rt;
+    }
+    if (info->recover) {
+        info->recover = false;
+        PR_NOTICE("A100 touch I2C recovered");
+    }
+#else
     TUYA_CALL_ERR_RETURN(tdd_tp_i2c_port_read(info->i2c_cfg.port, CST816_ADDR, REG_STATUS, 1, buf, sizeof(buf)));
+#endif
 
     /* get point number */
     read_num = CST816_POINT_NUM;

@@ -232,6 +232,12 @@ OPERATE_RET guided_wechat_core_init(void)
 
     /* Screen */
     lv_obj_t *screen = lv_obj_create(act_screen);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    // A100 draws its own panel on act_screen after this lock is released.
+    // Keep the SDK widgets for callbacks but never present their status bar.
+    lv_obj_add_flag(screen, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_bg_color(act_screen, lv_color_black(), 0);
+#endif
     lv_obj_set_size(screen, LV_HOR_RES, LV_VER_RES);
     lv_obj_set_style_bg_color(screen, lv_color_hex(0xF0F0F0), 0);
     lv_obj_set_style_pad_all(screen, 0, 0);

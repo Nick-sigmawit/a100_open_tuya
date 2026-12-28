@@ -21,6 +21,9 @@
 
 #if defined(ENABLE_COMP_AI_AUDIO) && (ENABLE_COMP_AI_AUDIO == 1)
 #include "ai_audio_input.h"
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+#include "svc_ai_player.h"
+#endif
 #include "ai_audio_player.h"
 #endif
 
@@ -32,6 +35,9 @@
 #include "ai_manage_mode.h"
 #include "ai_chat_main.h"
 #include "ai_mode_a100.h"
+#if A100_DUAL_VOICE
+#include "tuya_ai_client.h"
+#endif
 /***********************************************************
 ************************macro define************************
 ***********************************************************/
@@ -150,10 +156,15 @@ static void __ai_handle_event(AI_NOTIFY_EVENT_T *event)
     switch(event->type) {
 #if defined(ENABLE_COMP_AI_AUDIO) && (ENABLE_COMP_AI_AUDIO == 1)
         case AI_USER_EVT_PLAY_CTL_PLAY:
-        case AI_USER_EVT_PLAY_CTL_RESUME:{
             ai_audio_player_set_resume(true);
-        }
-        break;
+            break;
+        case AI_USER_EVT_PLAY_CTL_RESUME:
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+            if (a100_queue_music_continue() != OPRT_OK) PR_WARN("A100 music resume queue failed");
+#else
+            ai_audio_player_set_resume(true);
+#endif
+            break;
         case AI_USER_EVT_PLAY_CTL_PAUSE:{
             ai_audio_player_stop(AI_AUDIO_PLAYER_BG);
         }
@@ -327,6 +338,8 @@ static int __ai_mqtt_connected_evt(void *data)
     if (!sg_ai_agent_inited) {
         TUYA_CALL_ERR_RETURN(ai_agent_init());
         sg_ai_agent_inited = true;
+    } else {
+        TUYA_CALL_ERR_RETURN(tuya_ai_client_mqtt_reconnected());
     }
     return rt;
 #else

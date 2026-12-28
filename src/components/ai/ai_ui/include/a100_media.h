@@ -13,6 +13,9 @@ typedef struct {
 void a100_media_request(int slot, int kind);
 // NULL with missing=false means the current request is still loading.
 a100_media_t *a100_media_take(bool *missing);
+bool a100_preview_configured(unsigned slot);
+a100_media_t *a100_shake_take(unsigned *slot);
+void a100_shake_sound(void);
 int a100_media_next(a100_media_t *image);
 void a100_media_free(a100_media_t *image);
 
@@ -38,7 +41,9 @@ a100_media_t *a100_album_load(uint32_t id);
 void a100_media_init(void);
 void a100_media_slot(unsigned slot, const char *json);
 void a100_media_current(unsigned slot);
+void a100_media_recheck_on_pair(void);
 void a100_media_reset(void);
 bool a100_media_purge_roles(void);
 void a100_media_prepare_shutdown(void);
+void a100_media_prepare_restart(void);
 a100_media_t *a100_media_decode(uint8_t *data, unsigned size, bool validate);

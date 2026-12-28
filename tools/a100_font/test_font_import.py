@@ -30,6 +30,7 @@ typedef void *TAL_HASH_HANDLE;
 bool a100_storage_is_ready(void);
 int a100_storage_capacity(uint64_t *,uint64_t *);
 
+void tal_system_sleep(unsigned ms);
 uint32_t tal_system_get_millisecond(void);
 TUYA_FILE tkl_fopen(const char *,const char *);
 int tkl_fclose(TUYA_FILE);
@@ -62,6 +63,7 @@ int tal_sha256_free(TAL_HASH_HANDLE);
 typedef struct {uint8_t *data;size_t size;} hash_ctx;
 static void (*hash_callback)(const uint8_t *,size_t,uint8_t *);
 void set_hash(void (*cb)(const uint8_t *,size_t,uint8_t *)) {hash_callback=cb;}
+void a100_font_diag(char stage,uint32_t a,uint32_t b){(void)stage;(void)a;(void)b;}
 static uint32_t tick;
 static int ready=1, io_fail, rename_fail;
 static uint64_t free_bytes=32000000;
@@ -70,6 +72,7 @@ void setup(const char *p) {reset_state();snprintf(base,sizeof(base),"%s",p);read
 void faults(int io,int ren) {io_fail=io;rename_fail=ren;}
 void space(uint64_t n) {free_bytes=n;}
 void advance(uint32_t n) {tick+=n;}
+void tal_system_sleep(unsigned ms) {tick+=ms;}
 void mounted(int n) {ready=n;}
 bool a100_storage_is_ready(void) {return ready;}
 int a100_storage_capacity(uint64_t *a,uint64_t *t) {*a=free_bytes;*t=32000000;return 0;}
@@ -241,6 +244,40 @@ int tal_sha256_free(TAL_HASH_HANDLE c) {hash_ctx *h=c;free(h->data);free(h);retu
                 self.assertEqual(self.call('FNCOMMIT','1234abcd'),('ERR','FONT_IO'))
             self.assertEqual((self.root/'font/cn.ttf').read_bytes(),self.old)
             self.lib.faults(0,0)
+    def test_stall_offset_abort_and_retry(self):
+        full = self.data * 65
+        self.data = full[:134904]
+        self.sha = hashlib.sha256(full).hexdigest()
+        self.assertEqual(self.call('FNSET','1234abcd:1'),('OK','READY'))
+        self.assertEqual(self.call('FNFILE','cn.ttf'),('OK','READY'))
+        self.assertEqual(self.call('FNHASH',self.sha),('OK','READY'))
+        self.assertEqual(self.call('FNBEGIN',str(len(full))),('OK','0'))
+        self.send(True)
+        staged = self.root/'font.incoming/cn.ttf'
+        self.assertEqual(staged.read_bytes(), self.data)
+        self.assertEqual(self.call('FNABORT'), ('OK','ABORTED'))
+        self.assertFalse(staged.exists())
+        self.assertEqual((self.root/'font/cn.ttf').read_bytes(),self.old)
+        self.data = full
+        self.begin()
+        self.send(True)
+        self.assertEqual(self.call('FNEND',self.sha),('OK',self.sha))
+        self.assertEqual(self.call('FNCOMMIT','1234abcd'),('OK','1234abcd'))
+        self.assertEqual((self.root/'font/cn.ttf').read_bytes(),full)
+
+    def test_write_error_after_successful_packets(self):
+        self.data = self.data * 2
+        self.sha = hashlib.sha256(self.data).hexdigest()
+        self.begin()
+        for pos in range(0,4032,168):
+            if pos == 4032-168: self.lib.faults(1,0)
+            part = self.data[pos:pos+168]
+            body = f'{pos:06x}:' + base64.urlsafe_b64encode(part).decode().rstrip('=')
+            expected = ('OK',str(pos+168)) if pos+168 < 4032 else ('ERR','FONT_IO')
+            self.assertEqual(self.call('FNDATA',body),expected)
+        self.assertFalse((self.root/'font.incoming').exists())
+        self.assertEqual((self.root/'font/cn.ttf').read_bytes(),self.old)
+
     def test_idle_session_expires(self):
         self.begin();self.lib.advance(120001)
         self.assertEqual(self.call('FNDATA','000000:AAEA'),('ERR','FONT_NO_SESSION'))

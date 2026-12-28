@@ -13,6 +13,17 @@ static const TDL_POWER_OCV_PT_T curve[] = {
 };
 
 static bool adc_ready;
+static uint32_t adc_failures, last_warning_ms;
+
+static OPERATE_RET adc_failed(int sample)
+{
+    uint32_t now = (uint32_t)tal_system_get_millisecond();
+    if (++adc_failures == 1 || now - last_warning_ms >= 30000u) {
+        last_warning_ms = now;
+        PR_WARN("A100 ADC14 failed sample=%d count=%u", sample, adc_failures);
+    }
+    return OPRT_COM_ERROR;
+}
 
 static OPERATE_RET battery_voltage(TDD_POWER_DEV_HANDLE_T ctx, uint32_t *mv)
 {
@@ -34,19 +45,19 @@ static OPERATE_RET battery_voltage(TDD_POWER_DEV_HANDLE_T ctx, uint32_t *mv)
     // One ADC acquisition/configuration per batch instead of eight cross-core setups.
     int32_t samples[8] = {0};
     if (tkl_adc_read_voltage(TUYA_ADC_NUM_0, samples, 8) != OPRT_OK) {
-        return OPRT_COM_ERROR;
+        return adc_failed(-1);
     }
     int32_t sum = 0, low = 2000, high = 0;
     for (unsigned i = 0; i < 8; ++i) {
         int32_t sample = samples[i];
         if (sample < 500 || sample > 1200) {
-            PR_WARN("A100 ADC14 invalid sample %d mV", sample);
-            return OPRT_COM_ERROR;
+            return adc_failed(sample);
         }
         sum += sample;
         if (sample < low) low = sample;
         if (sample > high) high = sample;
     }
+    adc_failures = 0;
     *mv = ((sum - low - high) * 4 + 3) / 6;
     return OPRT_OK;
 }

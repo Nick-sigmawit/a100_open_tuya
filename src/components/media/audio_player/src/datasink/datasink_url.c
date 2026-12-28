@@ -186,6 +186,14 @@ OPERATE_RET datasink_url_exit(void* handle)
     return OPRT_OK;
 }
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+// Called on the reader thread immediately after a successful data read.
+uint32_t a100_url_length(void *handle)
+{
+    URL_DATASINK_CTX_T *ctx = handle;
+    return ctx && !ctx->chunked ? ctx->length : 0;
+}
+#endif
 OPERATE_RET datasink_url_read(void* handle, uint8_t *data, uint32_t len, uint32_t *out_len)
 {
     URL_DATASINK_CTX_T *ctx = (URL_DATASINK_CTX_T *)handle;

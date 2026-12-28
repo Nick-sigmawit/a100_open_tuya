@@ -37,6 +37,8 @@ static char *s_player_cmd_str[PLAYER_CMD_MAX] = {
     "DEINIT",
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
     "VOLUME_DING",
+    "A100_CONTINUE",
+    "SHAKE",
 #endif
 };
 
@@ -67,6 +69,59 @@ typedef struct {
 static AI_PLAYER_CTX_T s_ai_player_ctx = {0};
 
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+// The player task owns one URL independently of playlist_clear(). The
+// start message owns a copy, and the URL sink makes its own independent copy.
+static char *last_music_url;
+static AI_AUDIO_CODEC_E last_music_codec;
+
+static void remember_music(AI_PLAYER_MSG_T *msg)
+{
+    char *url = msg->param.cmd_start.src == AI_PLAYER_SRC_URL ? msg->param.cmd_start.value : NULL;
+    if (last_music_url && last_music_url != url) Free(last_music_url);
+    last_music_url = url;
+    if (url) {
+        last_music_codec = msg->param.cmd_start.codec;
+        msg->param.cmd_start.value = NULL; // transfer ownership, including on replay
+    }
+}
+
+// BG only, owned by the player task. Zero total denotes unknown length.
+static struct {
+    AI_PLAYER_T *source;
+    uint32_t start, report, last, last_rx, bytes, total, empty, pcm, writes, failures, decode_neg;
+    int read_rc, decode_rc, write_rc;
+} music;
+
+static void music_report(const char *event, uint32_t now)
+{
+    music.report = now;
+    PR_NOTICE("A100 music %s ms=%u rx=%u/%u rxGapMs=%u empty=%u readRc=%d", event, now - music.start,
+              music.bytes, music.total, now - music.last_rx, music.empty, music.read_rc);
+    PR_NOTICE("A100 music pcmBytes=%u writes=%u gapMs=%u writeErr=%u lastErr=%d decNeg=%u lastNeg=%d",
+              music.pcm, music.writes, now - music.last, music.failures, music.write_rc,
+              music.decode_neg, music.decode_rc);
+}
+
+static void music_end(AI_PLAYER_T *player, const char *event)
+{
+    if (music.source && player == music.source) {
+        music_report(event, (uint32_t)tal_system_get_millisecond());
+        music.source = NULL;
+    }
+}
+
+static void music_output(uint32_t bytes, OPERATE_RET rc)
+{
+    if (rc == OPRT_OK) {
+        music.pcm += bytes;
+        music.writes++;
+        music.last = (uint32_t)tal_system_get_millisecond();
+    } else {
+        music.failures++;
+        music.write_rc = rc;
+    }
+}
+
 // Player-thread only. Report once per spoken reply, never log per frame.
 static struct {
     AI_PLAYER_T *source;
@@ -132,12 +187,22 @@ static OPERATE_RET __cmd_player_start(AI_PLAYER_T *player, AI_PLAYER_MSG_T *msg)
 {
     OPERATE_RET rt = OPRT_OK;
 
-    PR_DEBUG("start player %s value=%s", s_player_mode_str[player->mode], msg->param.cmd_start.value ? msg->param.cmd_start.value : "null");
+    PR_DEBUG("start player %s src=%d", s_player_mode_str[player->mode], (int)msg->param.cmd_start.src);
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    music_end(player, "replace");
+#endif
     TUYA_CALL_ERR_RETURN(ai_player_datasink_start(player->sink, msg->param.cmd_start.src, msg->param.cmd_start.value));
     TUYA_CALL_ERR_RETURN(ai_player_decoder_start(player->decoder, msg->param.cmd_start.codec));
 
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    if (player->mode == AI_PLAYER_MODE_BACKGROUND) {
+        remember_music(msg);
+        memset(&music, 0, sizeof(music));
+        music.source = player;
+        music.start = music.report = music.last_rx = music.last = (uint32_t)tal_system_get_millisecond();
+        PR_NOTICE("A100 music start src=%d", (int)msg->param.cmd_start.src);
+    }
     if (player->mode == AI_PLAYER_MODE_FOREGROUND && a100_player_in_chat()) {
         memset(&speech_stats, 0, sizeof(speech_stats));
         speech_stats.source = player;
@@ -169,6 +234,7 @@ static OPERATE_RET __cmd_player_stop(AI_PLAYER_T *player)
     PR_DEBUG("stop player %s", s_player_mode_str[player->mode]);
 
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    music_end(player, "stop_cmd");
     if (speech_stats.source == player) {
         PR_NOTICE("A100 speech writes=%u empty=%u decodeMaxMs=%u writeMaxMs=%u gapMaxMs=%u excessMaxMs=%u errors=%u",
                   speech_stats.writes, speech_stats.empty_reads, speech_stats.decode_ms, speech_stats.write_ms,
@@ -201,6 +267,9 @@ static OPERATE_RET __cmd_player_stop(AI_PLAYER_T *player)
 
 static OPERATE_RET __cmd_player_pause(AI_PLAYER_T *player)
 {
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    if (music.source == player) music_report("pause", (uint32_t)tal_system_get_millisecond());
+#endif
     player->state = AI_PLAYER_PAUSED;
 
     AI_PLAYER_EVT_T evt = {
@@ -213,6 +282,9 @@ static OPERATE_RET __cmd_player_pause(AI_PLAYER_T *player)
 
 static OPERATE_RET __cmd_player_resume(AI_PLAYER_T *player)
 {
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    if (music.source == player) music_report("resume", (uint32_t)tal_system_get_millisecond());
+#endif
     player->state = AI_PLAYER_PLAYING;
 
     AI_PLAYER_EVT_T evt = {
@@ -223,8 +295,42 @@ static OPERATE_RET __cmd_player_resume(AI_PLAYER_T *player)
     return OPRT_OK;
 }
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+// Resolve state on the player queue, after any previously queued stop.
+// Never enqueue another start: repeated resume requests must be idempotent.
+static OPERATE_RET continue_music(AI_PLAYER_T *player)
+{
+    if (player->mode != AI_PLAYER_MODE_BACKGROUND) return OPRT_OK;
+    if (player->state == AI_PLAYER_PLAYING) {
+        PR_NOTICE("A100 music resume already playing");
+        return OPRT_OK;
+    }
+    if (player->state == AI_PLAYER_PAUSED) {
+        PR_NOTICE("A100 music resume paused");
+        return __cmd_player_resume(player);
+    }
+    if (player->state != AI_PLAYER_STOPPED || !last_music_url) {
+        PR_NOTICE("A100 music resume no history");
+        return OPRT_OK;
+    }
+    AI_PLAYER_MSG_T start = {0};
+    start.param.cmd_start.src = AI_PLAYER_SRC_URL;
+    start.param.cmd_start.value = last_music_url;
+    start.param.cmd_start.codec = last_music_codec;
+    PR_NOTICE("A100 music resume restart last");
+    return __cmd_player_start(player, &start);
+}
+#endif
+
 static OPERATE_RET __cmd_player_exit(AI_PLAYER_T *player)
 {
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    if (player->mode == AI_PLAYER_MODE_BACKGROUND && last_music_url) {
+        Free(last_music_url);
+        last_music_url = NULL;
+    }
+    music_end(player, "destroy");
+#endif
     ai_player_datasink_deinit(player->sink);
     ai_player_decoder_deinit(player->decoder);
     s_ai_player_ctx.player[player->mode] = NULL;
@@ -273,6 +379,19 @@ static OPERATE_RET __handle_player_streaming_source(AI_PLAYER_T *player)
     if (!player->has_pending_output) {
         uint32_t out_len = 0;
         rt = ai_player_datasink_read(player->sink, player->framebuf + player->offset, AI_PLAYER_FRAMEBUF_SIZE - player->offset, &out_len);
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+        if (music.source == player) {
+            if (rt == OPRT_OK && out_len) {
+                music.bytes += out_len;
+                music.last_rx = (uint32_t)tal_system_get_millisecond();
+                if (!music.total) music.total = a100_sink_length(player->sink);
+            } else if (rt == OPRT_OK) {
+                music.empty++;
+            } else if (rt != OPRT_NOT_FOUND) {
+                music.read_rc = rt;
+            }
+        }
+#endif
         if(OPRT_OK == rt) {
             player->offset += out_len;
         } else if(OPRT_NOT_FOUND == rt) {
@@ -290,6 +409,9 @@ static OPERATE_RET __handle_player_streaming_source(AI_PLAYER_T *player)
         if(is_eof) {
             PR_NOTICE("ai player %s eof", s_player_mode_str[player->mode]);
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+            music_end(player, music.total && music.bytes < music.total ? "early_eof" : "eof");
+#endif
             __cmd_player_stop(player);
             __switch_player_mode();
         }
@@ -313,6 +435,10 @@ static OPERATE_RET __handle_player_streaming_source(AI_PLAYER_T *player)
     rt = ai_player_decoder_process(player->decoder, player->framebuf, player->offset, player->decode_buf, AI_PLAYER_DECODEBUF_SIZE, &output);
 
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    if (music.source == player && rt < 0 && rt != OPRT_BUFFER_NOT_ENOUGH) {
+        music.decode_neg++;
+        music.decode_rc = rt;
+    }
     if (speech_stats.source == player) {
         uint32_t elapsed = (uint32_t)tal_system_get_millisecond() - decode_start;
         if (elapsed > speech_stats.decode_ms) speech_stats.decode_ms = elapsed;
@@ -524,6 +650,7 @@ static OPERATE_RET __handle_player_streaming(void)
         uint32_t start = (uint32_t)tal_system_get_millisecond();
         OPERATE_RET result = s_ai_player_ctx.consumer.write(s_ai_player_ctx.consumer_handle, active_player->decode_buf,
                                                            active_player->decode_size);
+        if (music.source == active_player) music_output(active_player->decode_size, result);
         if (speech_stats.source == active_player) speech_write_stats(start, active_player->decode_size, result);
 #else
         s_ai_player_ctx.consumer.write(s_ai_player_ctx.consumer_handle, active_player->decode_buf, active_player->decode_size);
@@ -539,6 +666,11 @@ static OPERATE_RET __handle_player_streaming(void)
 static const int16_t ding_pcm[] = {
 #include "a100_ding_pcm.inc"
 };
+static const int16_t shake_pcm[] = {
+#include "a100_shake_pcm.inc"
+};
+static const int16_t *cue_pcm;
+static unsigned cue_samples;
 static unsigned ding_pos;
 static bool ding_active;
 static unsigned chat_active;
@@ -562,18 +694,30 @@ OPERATE_RET a100_queue_volume_ding(void)
     return tal_queue_post(s_ai_player_ctx.queue, &msg, 0);
 }
 
+OPERATE_RET a100_queue_music_continue(void)
+{
+    AI_PLAYER_MSG_T msg = {.mode = AI_PLAYER_MODE_BACKGROUND, .cmd = PLAYER_CMD_A100_CONTINUE};
+    return s_ai_player_ctx.queue ? tal_queue_post(s_ai_player_ctx.queue, &msg, 0) : OPRT_COM_ERROR;
+}
+
+OPERATE_RET a100_queue_shake(void)
+{
+    AI_PLAYER_MSG_T msg = {.mode = AI_PLAYER_MODE_FOREGROUND, .cmd = PLAYER_CMD_SHAKE};
+    return s_ai_player_ctx.queue ? tal_queue_post(s_ai_player_ctx.queue, &msg, 0) : OPRT_COM_ERROR;
+}
+
 static void ding_frame(void)
 {
     const unsigned samples = 320; // 20 ms, 16 kHz mono
     if (a100_player_in_chat() || !s_ai_player_ctx.consumer.write || s_ai_player_ctx.is_playing || s_ai_player_ctx.mute ||
-        ding_pos + samples > sizeof(ding_pcm) / sizeof(ding_pcm[0])) {
+        ding_pos + samples > cue_samples) {
         ding_active = false;
         return;
     }
     OPERATE_RET result = s_ai_player_ctx.consumer.write(s_ai_player_ctx.consumer_handle,
-                                                       ding_pcm + ding_pos, samples * sizeof(int16_t));
+                                                       cue_pcm + ding_pos, samples * sizeof(int16_t));
     ding_pos += samples;
-    ding_active = result == OPRT_OK && ding_pos < sizeof(ding_pcm) / sizeof(ding_pcm[0]);
+    ding_active = result == OPRT_OK && ding_pos < cue_samples;
     if (!ding_active) {
         PR_DEBUG("A100 PCM cue end rc=%d samples=%u", result, ding_pos);
     }
@@ -589,6 +733,10 @@ static void __ai_player_thread_cb(void* args)
     while(tal_thread_get_state(s_ai_player_ctx.thread) == THREAD_STATE_RUNNING) {
         uint32_t wait_ms = s_ai_player_ctx.msg_timeout;
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+        if (music.source && music.source->state == AI_PLAYER_PLAYING) {
+            uint32_t now = (uint32_t)tal_system_get_millisecond();
+            if (now - music.report >= 5000U) music_report("tick", now);
+        }
         if (ding_active) {
             wait_ms = 20;
         }
@@ -603,6 +751,9 @@ static void __ai_player_thread_cb(void* args)
             if(s_ai_player_ctx.is_playing) {
                 rt = __handle_player_streaming();
                 if(OPRT_OK != rt) {
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+                    music_end(s_ai_player_ctx.active_player, "stream_error");
+#endif
                     __cmd_player_stop(s_ai_player_ctx.active_player);
                     __switch_player_mode();
                 }
@@ -611,9 +762,12 @@ static void __ai_player_thread_cb(void* args)
         }
 
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
-        if (msg.cmd == PLAYER_CMD_VOLUME_DING) {
+        if (msg.cmd == PLAYER_CMD_VOLUME_DING || msg.cmd == PLAYER_CMD_SHAKE) {
             if (!a100_player_in_chat() && !ding_active && !s_ai_player_ctx.is_playing && !s_ai_player_ctx.mute) {
                 PR_DEBUG("A100 PCM cue start");
+                bool shake = msg.cmd == PLAYER_CMD_SHAKE;
+                cue_pcm = shake ? shake_pcm : ding_pcm;
+                cue_samples = (shake ? sizeof(shake_pcm) : sizeof(ding_pcm)) / sizeof(int16_t);
                 ding_pos = 0;
                 ding_frame();
             }
@@ -641,6 +795,11 @@ static void __ai_player_thread_cb(void* args)
             case PLAYER_CMD_RESUME:
                 rt = __cmd_player_resume(player);
                 break;
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+            case PLAYER_CMD_A100_CONTINUE:
+                rt = continue_music(player);
+                break;
+#endif
             case PLAYER_CMD_EXIT:
                 rt = __cmd_player_exit(player);
                 break;
@@ -652,6 +811,9 @@ static void __ai_player_thread_cb(void* args)
         }
 
         if((OPRT_OK != rt) && player) {
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+            music_end(player, "cmd_error");
+#endif
             PR_ERR("ai player cmd error: %d", rt);
             __cmd_player_stop(player);
         }

@@ -22,6 +22,7 @@ static int s_percent = -1;
 static int s_charge = -1;
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
 static uint32_t s_last_volume_ms;
+static uint32_t volume_delay_ms = 2000u;
 static unsigned s_volume_dirty;
 #else
 static bool s_save_pending;
@@ -138,7 +139,7 @@ enum { PANEL_SILENT = 0x100u };
 static unsigned panel_volume;
 static THREAD_HANDLE panel_thread;
 
-// Save the final volume after a quiet period. Retry failed saves at the same rate.
+// Save the final volume after a quiet period. Bound retries during a persistent storage fault.
 void a100_flush_volume(bool force)
 {
     if (!__atomic_load_n(&s_volume_dirty, __ATOMIC_ACQUIRE) || (!force && a100_volume_in_chat())) {
@@ -150,12 +151,14 @@ void a100_flush_volume(bool force)
         return;
     }
     uint32_t now = (uint32_t)tal_system_get_millisecond();
-    if (__atomic_load_n(&s_volume_dirty, __ATOMIC_RELAXED) && (force || now - s_last_volume_ms >= 2000u)) {
+    if (__atomic_load_n(&s_volume_dirty, __ATOMIC_RELAXED) && (force || now - s_last_volume_ms >= volume_delay_ms)) {
         if (a100_save_current_volume() == OPRT_OK) {
+            volume_delay_ms = 2000u;
             __atomic_store_n(&s_volume_dirty, 0, __ATOMIC_RELEASE);
         } else {
-            PR_WARN("A100 volume save failed, retry pending");
-            s_last_volume_ms = now;
+            volume_delay_ms = volume_delay_ms < 15000u ? volume_delay_ms * 2u : 30000u;
+            s_last_volume_ms = (uint32_t)tal_system_get_millisecond();
+            PR_WARN("A100 volume save failed, retry ms=%u", volume_delay_ms);
         }
     }
     tal_mutex_unlock(s_lock);

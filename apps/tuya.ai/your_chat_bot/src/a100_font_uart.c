@@ -2,6 +2,7 @@
 #include "tuya_cloud_types.h"
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
 #include "tal_api.h"
+#include "tal_sw_timer.h"
 #include "tkl_fs.h"
 #include "bk_filesystem.h"
 #include "a100_font_import.h"
@@ -10,12 +11,15 @@
 #include "a100_ui.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 extern OPERATE_RET tkl_system_get_hw_unique_id(uint8_t *, uint8_t *);
 extern int shell_log_raw_data(const uint8_t *, uint16_t);
 extern void shell_set_a100_rx_hook(int (*hook)(unsigned char));
-typedef struct { char text[289]; } frame_t;
-static QUEUE_HANDLE inbox, fonts;
+static QUEUE_HANDLE load_requests, fonts;
+static MUTEX_HANDLE font_lock;
+static TIMER_ID reboot_timer;
+static char reboot_token[9];
 static THREAD_HANDLE worker;
 static char s_chip_id[65], s_boot_id[33];
 static bool storage_ready;
@@ -27,6 +31,11 @@ bool a100_font_block_import(bool block)
     unsigned expected = block ? FONT_IDLE : FONT_BLOCKED;
     return __atomic_compare_exchange_n(&font_access, &expected, block ? FONT_BLOCKED : FONT_IDLE,
                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+bool a100_font_busy(void)
+{
+    return __atomic_load_n(&font_access, __ATOMIC_ACQUIRE) == FONT_WORKING;
 }
 
 bool a100_storage_is_ready(void) { return storage_ready; }
@@ -70,29 +79,108 @@ static void factory_boot_info(void)
         snprintf(s_boot_id + 2 * i, 3, "%02x", (unsigned)(uint8_t)tal_system_get_random(256));
 }
 
-// Mailbox receiver only copies complete frames. Flash and SHA256 run in a worker.
+static void dispatch(char *line);
+
+// The AP shell task (not the mailbox ISR) delivers the complete CP frame.
+// Finish the command on this task before accepting the next frame, as on A200.
 static int receive_byte(unsigned char byte)
 {
-    static frame_t frame;
+    static char frame[289];
     static unsigned used;
     static uint32_t last;
     static bool discard;
     if (!used && byte != '@') return 0;
     uint32_t now = tal_system_get_millisecond();
-    if (byte == '@') { used = 0; discard = false; }
-    else if (now - last > 1000) discard = true;
+    if (byte == '@') {
+        used = 0;
+        discard = false;
+    } else if ((uint32_t)(now - last) > 1000U) {
+        discard = true;
+    }
     last = now;
     if (byte == '\n') {
         if (!discard) {
-            if (used && frame.text[used-1] == '\r') --used;
-            frame.text[used] = 0;
-            tal_queue_post(inbox, &frame, 0);
+            if (used && frame[used - 1] == '\r') --used;
+            frame[used] = 0;
+            dispatch(frame);
         }
         used = 0;
-    } else if (used >= sizeof(frame.text)-1 || (byte != '\r' && (byte < 32 || byte > 126))) {
+    } else if (used >= sizeof(frame) - 1 || (byte != '\r' && (byte < 32 || byte > 126))) {
         discard = true;
-    } else if (!discard) frame.text[used++] = byte;
+    } else if (!discard) {
+        frame[used++] = byte;
+    }
     return 1;
+}
+
+static void reboot_after_receipt(TIMER_ID timer, void *arg)
+{
+    (void)timer;
+    (void)arg;
+    a100_media_prepare_shutdown();
+    tal_system_reset();
+}
+
+// The worker and shell share this lock. The atomic gate stays held between
+// frames so a system reset can only claim it outside a transfer.
+static bool font_enter(bool block)
+{
+    if (block) a100_font_diag('L', 0, 0);
+    tal_mutex_lock(font_lock);
+    if (block) a100_font_diag('M', 0, 0);
+    // While the mutex is held only this task can release FONT_WORKING.
+    // Reset can claim FONT_IDLE only. Do not issue an exclusive operation
+    // on each block of a session which already owns the gate.
+    unsigned state = __atomic_load_n(&font_access, __ATOMIC_ACQUIRE);
+    if (state == FONT_WORKING) {
+        if (block) a100_font_diag('S', 0, 0);
+        return true;
+    }
+    if (state == FONT_IDLE && __atomic_compare_exchange_n(&font_access, &state, FONT_WORKING, false,
+                                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return true;
+    tal_mutex_unlock(font_lock);
+    return false;
+}
+
+static void font_leave(void)
+{
+    if (!reboot_token[0] && !a100_font_import_active()) {
+        // Also covers idle expiry in the worker with no final serial command.
+        // Invalidate queued sleep requests before making the gate available.
+        a100_idle_activity();
+        __atomic_store_n(&font_access, FONT_IDLE, __ATOMIC_RELEASE);
+    }
+    tal_mutex_unlock(font_lock);
+}
+
+static const char *font_command(const char *cmd, const char *data, char answer[65])
+{
+    bool block = !strcmp(cmd, "FNDATA");
+    if (!font_enter(block)) return "BUSY";
+    if (block) a100_font_diag('G', 0, 0);
+    const char *error = NULL;
+    if (reboot_token[0]) {
+        if (!strcmp(cmd, "FNREBOOT") && !strcmp(data, reboot_token))
+            strcpy(answer, reboot_token);
+        else
+            error = "BUSY";
+    } else {
+        a100_idle_activity();
+        if (block) a100_font_diag('I', 0, 0);
+        error = a100_font_import_command(cmd, data, answer);
+        if (!error && !strcmp(cmd, "FNREBOOT")) {
+            if ((!reboot_timer && tal_sw_timer_create(reboot_after_receipt, NULL, &reboot_timer) != OPRT_OK) ||
+                tal_sw_timer_start(reboot_timer, 1500, TAL_TIMER_ONCE) != OPRT_OK)
+                error = "FONT_REBOOT";
+            else
+                strcpy(reboot_token, answer);
+        }
+    }
+    if (block) a100_font_diag('U', 0, 0);
+    font_leave();
+    if (block) a100_font_diag('F', 0, 0);
+    return error;
 }
 
 static void dispatch(char *line)
@@ -117,25 +205,27 @@ static void dispatch(char *line)
         !*data || strlen(data) > (!strcmp(cmd,"FNDATA") ? 231 : 64) ||
         strspn(data,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:/-") != strlen(data)) return;
 
+    bool block = !strcmp(cmd, "FNDATA");
+    uint32_t tag = block ? (uint32_t)strtoul(seq, NULL, 16) : 0;
+    if (block) a100_font_diag('P', tag, (uint32_t)strtoul(data, NULL, 16));
     char answer[65] = {0};
     const char *result = answer, *error = NULL;
     if (!strcmp(cmd,"FHELLO")) result = "A100-FACTORY/3";
     else if (!strcmp(cmd,"FBOOT")) result = s_boot_id;
     else if (!strcmp(cmd,"FCHIP") && *s_chip_id) result = s_chip_id;
     else if (!strcmp(cmd,"FID") || !strcmp(cmd,"FCHIP")) error = "NOT_READY";
-    else if (!strncmp(cmd,"FN",2)) error = a100_font_import_command(cmd,data,answer);
+    else if (!strncmp(cmd,"FN",2)) error = font_command(cmd,data,answer);
     else error = "UNSUPPORTED";
     char body[128], reply[160];
     int n = snprintf(body,sizeof(body),"1|%s|%s|%s|%s",seq,cmd,error?"ERR":"OK",error?error:result);
     if (n <= 0 || n >= (int)sizeof(body)) return;
     n = snprintf(reply,sizeof(reply),"\r\n@A100|%s|%04X\n",body,(unsigned)id_crc16(body,n));
-    if (n > 0 && n < (int)sizeof(reply)) shell_log_raw_data((const uint8_t *)reply,n);
-    if (!error && (!strcmp(cmd,"FNCOMMIT") || !strcmp(cmd,"FNABORT"))) a100_capacity_changed();
-    if (!error && !strcmp(cmd,"FNREBOOT")) {
-        tal_system_sleep(1500);
-        a100_media_prepare_shutdown();
-        tal_system_reset();
+    if (n > 0 && n < (int)sizeof(reply)) {
+        if (block) a100_font_diag('B', tag, error ? UINT32_MAX : (uint32_t)strtoul(answer, NULL, 10));
+        int posted = shell_log_raw_data((const uint8_t *)reply, (uint16_t)n);
+        if (block) a100_font_diag('Q', tag, (uint32_t)posted);
     }
+    if (!error && (!strcmp(cmd,"FNCOMMIT") || !strcmp(cmd,"FNABORT"))) a100_capacity_changed();
 }
 
 bool a100_font_take(a100_font_data_t *out)
@@ -143,13 +233,10 @@ bool a100_font_take(a100_font_data_t *out)
     return fonts && tal_queue_fetch(fonts,out,0) == OPRT_OK;
 }
 
-// UART frames always start with '@'. An empty prefix denotes a local load.
 bool a100_font_request(uint8_t language)
 {
-    frame_t request = {0};
-    request.text[1] = language;
-    return inbox && language > A100_EN && language < A100_LANG_COUNT &&
-           tal_queue_post(inbox, &request, 0) == OPRT_OK;
+    return load_requests && language > A100_EN && language < A100_LANG_COUNT &&
+           tal_queue_post(load_requests, &language, 0) == OPRT_OK;
 }
 
 static const char *const paths[A100_LANG_COUNT] = {
@@ -190,25 +277,20 @@ static void load_face(uint8_t language)
 static void font_worker(void *arg)
 {
     (void)arg;
-    frame_t frame;
+    uint8_t language;
     a100_font_data_t scan = {.available = 1};
     for (unsigned i = A100_CN; i < A100_LANG_COUNT; ++i)
         if (font_size(i)) scan.available |= 1u << i;
     tal_queue_post(fonts, &scan, 0);
     for (;;) {
-        bool received = tal_queue_fetch(inbox, &frame, 1000) == OPRT_OK;
-        unsigned expected = FONT_IDLE;
-        if (!__atomic_compare_exchange_n(&font_access, &expected, FONT_WORKING, false,
-                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && expected == FONT_BLOCKED)
-            continue;
-        if (received) {
-            if (!frame.text[0]) load_face((uint8_t)frame.text[1]);
-            else {
-                a100_idle_activity();
-                dispatch(frame.text);
-            }
-        }
-        if (!a100_font_import_active()) __atomic_store_n(&font_access, FONT_IDLE, __ATOMIC_RELEASE);
+        a100_font_diag('H', 1, 0);
+        bool received = tal_queue_fetch(load_requests, &language, 1000) == OPRT_OK;
+        if (!received && __atomic_load_n(&font_access, __ATOMIC_ACQUIRE) != FONT_WORKING) continue;
+        a100_font_diag('H', 2, 0);
+        if (!font_enter(false)) continue;
+        a100_font_diag('H', 3, 0);
+        if (received && !reboot_token[0]) load_face(language);
+        font_leave(); // also expires an abandoned session
     }
 }
 
@@ -217,13 +299,14 @@ void a100_font_uart_init(bool mounted)
     storage_ready = mounted && a100_font_import_recover();
     factory_boot_info();
     THREAD_CFG_T cfg = {.thrdname="a100_font",.stackDepth=12288,.priority=THREAD_PRIO_2};
-    if (tal_queue_create_init(&inbox,sizeof(frame_t),3) ||
+    if (tal_mutex_create_init(&font_lock) ||
+        tal_queue_create_init(&load_requests,sizeof(uint8_t),3) ||
         tal_queue_create_init(&fonts,sizeof(a100_font_data_t),1) ||
         tal_thread_create_and_start(&worker,NULL,NULL,font_worker,NULL,&cfg)) {
         PR_ERR("A100 font worker unavailable");
         return;
     }
     shell_set_a100_rx_hook(receive_byte);
-    PR_NOTICE("A100 font V4 baud=921600 chunk=168 storage=%d",storage_ready);
+    PR_NOTICE("A100 font V4 baud=921600 chunk=168 storage=%d direct=1 diag=3 sleep_guard=1",storage_ready);
 }
 #endif
