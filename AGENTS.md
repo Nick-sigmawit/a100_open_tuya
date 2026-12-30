@@ -126,3 +126,8 @@ TUYAOPEN_E2E=1 python -m unittest tools.cli_command.tests.test_config_e2e
 - Final outputs: `<project>/dist/`
 - Platform SDK cache: `platform/LINUX/`
 
+
+
+## A100 研发交验
+
+每次 A100 研发代码完成并自测、回写原事项后，在结束本轮前主动向项目经理对话发送交验报告，无需再次征求许可。使用 mcp__codex_app__send_message_to_thread，默认项目经理 threadId 为 01a2bb53-1068-7ef2-b318-cc958f7c35a4，以用户最新指定为准。报告包含事项编号与轮次、结论、证据（差异、测试、日志及适用的制品摘要）、待验证项和建议下一步。核对发送结果，发送失败时在最终回复说明。独验和看板由项目经理协调。

@@ -23,6 +23,7 @@ enum { POWER=1, ROLE, ROLE_SWITCHING, AI_UI_ACT_A100_SLEEP, OPRT_OK=0 };
 static unsigned current_page, deleting_id, pending_language, actions;
 static uint32_t now, touch, generation, shutdown_at;
 static struct {int chat;} ui;
+static struct {int layer;} protection;
 static struct {int status;} roles;
 static unsigned long_action, shutdowns, notices;
 static bool playing, chatting;
@@ -58,7 +59,7 @@ static void ai_ui_notify_action(int id,uint8_t *p,unsigned n) {
         source += uart[uart.index("enum { FONT_IDLE"):uart.index("bool a100_storage_is_ready")]
         source += uart[uart.index("static void font_leave"):uart.index("static const char *font_command")]
         source += ui[ui.index("static void poll_sleep"):ui.index("static void tick(lv_timer_t *timer)\n{")]
-        source += keys[keys.index("void a100_auto_sleep"):keys.index("static void on_key")]
+        source += keys[keys.index("void a100_auto_sleep"):keys.index("void a100_start_chat")]
         source += r'''
 int main(void) {
     saved=-1; load_sleep(); assert(sleep_index==2);

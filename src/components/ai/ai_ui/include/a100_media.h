@@ -26,6 +26,7 @@ bool a100_capacity_take(uint64_t *available, uint64_t *total);
 
 void a100_album_init(void);
 bool a100_album_clear(void);
+bool a100_album_hold(void);
 void a100_album_resume(void);
 typedef struct {
     unsigned count[2];
@@ -44,6 +45,6 @@ void a100_media_current(unsigned slot);
 void a100_media_recheck_on_pair(void);
 void a100_media_reset(void);
 bool a100_media_purge_roles(void);
-void a100_media_prepare_shutdown(void);
-void a100_media_prepare_restart(void);
+void a100_media_prepare_shutdown(const char *source);
+void a100_media_prepare_restart(const char *source);
 a100_media_t *a100_media_decode(uint8_t *data, unsigned size, bool validate);

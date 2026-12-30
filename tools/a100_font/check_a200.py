@@ -37,7 +37,7 @@ static char reply_buf[160];
 static char s_boot_id[33]="11111111111111111111111111111111",s_chip_id[65]="01020304050607080901020304050607";
 static int shell_log_raw_data(const uint8_t *p,uint16_t n){memcpy(reply_buf,p,n);reply_buf[n]=0;return 1;}
 #define a100_capacity_changed() ((void)0)
-#define a100_media_prepare_shutdown() ((void)0)
+#define a100_media_prepare_shutdown(source) ((void)0)
 #define tal_system_reset() (s_boot_id[0]='2')
 """+s[s.index('static uint16_t id_crc16'):s.index('static void factory_boot_info')]+s[s.index('static int receive_byte'):s.index('bool a100_font_take')]+"""
 void check_gate(void) {

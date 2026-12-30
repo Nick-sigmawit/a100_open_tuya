@@ -53,7 +53,7 @@ static int no_client,local_remove;
 #define tuya_iot_activated(client) (*(client))
 #define tal_system_sleep(ms) ((void)0)
 static int prepared;
-#define a100_media_prepare_restart() (++prepared)
+#define a100_media_prepare_restart(source) (++prepared)
 #define tal_system_reset() do {assert(prepared==reboot+1); ++reboot;} while(0)
 #define ai_audio_player_stop(...) ((void)0)
 #define ai_audio_player_alert(...) ((void)0)
@@ -71,7 +71,7 @@ static int delete_role(int key){roles_deleted |= 1<<key;return 0;}
 #define tal_kv_del(key) _Generic((key),char*:delete_station,default:delete_role)(key)
 void a100_roles_reset(void);
 #define a100_ui_reset_failed() (++failed)
-#define a100_media_prepare_shutdown() ((void)0)
+#define a100_media_prepare_shutdown(source) ((void)0)
 #define a100_save_chat_defaults() (++preferences,0)
 static int tal_kv_set(const char *k,const uint8_t *p,size_t n){
  if(!strcmp(k,"display"))assert(n==4 && !memcmp(p,(uint8_t[]){50,0,1,10},4));
@@ -89,6 +89,10 @@ static int tkl_fs_remove(const char *p){
  if(io_error && !strcmp(p,"album/00000004.bin"))return -1;
  return remove(p);
 }
+static void a100_ble_rebind_begin(bool active){(void)active;}
+static int provisioning;
+static void a100_wifi_rebind_if_idle(void){if(!provisioning)netmgr_conn_set(NETCONN_WIFI,NETCONN_CMD_RESET,NULL);}
+static void a100_ble_rebind_finish(void){}
 void a100_clear_pairing(void);
 bool a100_system_resetting(void);
 bool a100_pairing_only(void);
@@ -117,8 +121,8 @@ static int tuya_iot_activated_data_remove(int *client){
         c += album[album.index("void a100_album_resume"):album.index("void a100_album_init")]
         c += roles[roles.index("void a100_roles_reset"):roles.index("OPERATE_RET a100_roles_init")]
         c += media[media.index("static void path_for"):media.index("static int display_asset")]
-        c += media[media.index("bool a100_media_purge_roles"):media.index("static void download_worker")]
-        c += keys[keys.index("bool a100_system_resetting"):keys.index("void a100_finish_shutdown")]
+        c += media[media.index("bool a100_media_purge_roles"):media.index("static bool role_writing")]
+        c += keys[keys.index("bool a100_system_resetting"):keys.index("static void finish_shutdown")]
         c += """
 static void make(const char *p){FILE *f=fopen(p,"wb");assert(f);fputs("keep",f);fclose(f);}
 int main(void){
@@ -149,6 +153,10 @@ int main(void){
  a100_pairing_poll();a100_pairing_poll();
  assert(rechecks==2&&!long_action&&!paused&&!roles_deleted&&wifi==4&&reboot==2&&unbind==2);
  assert(!access("a100_roles/s3_5.bin",0)&&!access(CURRENT,0)&&preferences==8);
+ activated=1;long_action=3;a100_clear_pairing();assert(pairing_queued);
+ activated=0;provisioning=1;a100_pairing_poll();
+ assert(!long_action&&!paused&&!pairing_queued&&wifi==4&&unbind==2&&reboot==2);
+ provisioning=0;long_action=3;a100_clear_pairing();assert(wifi==5&&!long_action&&!paused);
  activated=0;
  resetting=roles_deleted=blocked=long_action=album_closed=0;
  make("a100_roles/s3_5.bin");io_error=2;

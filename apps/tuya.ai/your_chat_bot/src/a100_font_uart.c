@@ -117,7 +117,7 @@ static void reboot_after_receipt(TIMER_ID timer, void *arg)
 {
     (void)timer;
     (void)arg;
-    a100_media_prepare_shutdown();
+    a100_media_prepare_shutdown("font-commit");
     tal_system_reset();
 }
 

@@ -14,12 +14,12 @@ class BootGuard(unittest.TestCase):
 #include <assert.h>
 #define BOOT_GUARD "marker"
 #define OPRT_OK 0
-#define PR_NOTICE(fmt,rc) ((void)(rc))
+#define PR_NOTICE(...) ((void)0)
 #define PR_WARN(...) ((void)0)
 static bool mounted,reader_enabled,stopped,locked,fail;
-static int lock,marker,deletes;
-static void tal_mutex_lock(int l){assert(l && !locked);locked=true;}
-static void tal_mutex_unlock(int l){assert(l && locked);locked=false;}
+static void *lock; static int marker,deletes;
+static void tal_mutex_lock(void *l){assert(l && !locked);locked=true;}
+static void tal_mutex_unlock(void *l){assert(l && locked);locked=false;}
 static int tal_kv_set(const char *key,uint8_t *p,unsigned n){
     assert(locked && n==1);marker=*p;return 0;
 }
@@ -31,23 +31,23 @@ static int tal_kv_del(const char *key){
         code += r'''
 int main(void){
     for(int stage=PROBE;stage<=LFS_MOUNT;stage++){
-        marker=stage; a100_media_prepare_restart();
+        marker=stage; a100_media_prepare_restart("sdk-reset");
         assert(marker==stage && !deletes);
     }
-    marker=WORKERS; mounted=true; a100_media_prepare_restart();
-    lock=1; a100_media_prepare_restart();
-    assert(marker==WORKERS && !deletes && !restarting);
+    marker=WORKERS; mounted=true; a100_media_prepare_restart("sdk-reset");
+    lock=&marker; a100_media_prepare_restart("sdk-reset");
+    assert(marker==WORKERS && !deletes && restarting);
     reader_enabled=true;
-    a100_media_prepare_restart();
+    a100_media_prepare_restart("sdk-reset");
     assert(!marker && !begin_scan() && !marker && !stopped);
     restarting=false; marker=WORKERS;
     assert(begin_scan() && marker==SCAN);
-    a100_media_prepare_restart();
+    a100_media_prepare_restart("sdk-reset");
     assert(!marker && !stopped && !locked);
     restarting=false; stopped=true; marker=WORKERS;
-    assert(!begin_scan()); a100_media_prepare_restart(); assert(!marker);
+    assert(!begin_scan()); a100_media_prepare_restart("sdk-reset"); assert(!marker);
     restarting=false; stopped=false; fail=true; marker=WORKERS;
-    a100_media_prepare_restart(); assert(marker==WORKERS && !locked && !begin_scan());
+    a100_media_prepare_restart("sdk-reset"); assert(marker==WORKERS && !locked && !begin_scan());
 }
 '''
         with tempfile.TemporaryDirectory() as work:

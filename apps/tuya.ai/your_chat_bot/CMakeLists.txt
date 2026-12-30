@@ -42,6 +42,7 @@ aux_source_directory(${APP_PATH}/src APP_SRCS)
 
 set(APP_INC ${APP_PATH}/include)
 if (CONFIG_BOARD_CHOICE STREQUAL "TUYA_T5AI_BOARD_JD9855")
+    target_compile_definitions(tuya_cloud_service PRIVATE A100_BLE_REBIND=1)
     # KV uses LittleFS 2.8. T5AI VFS uses 2.5 with a smaller lfs_t.
     # Keep KV's on-flash format and bind each caller to its own ABI.
     foreach(api IN ITEMS

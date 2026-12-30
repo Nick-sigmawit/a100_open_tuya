@@ -16,6 +16,7 @@
 #include "ai_audio_player.h"
 #include "tuya_ai_agent.h"
 #include "tuya_iot.h"
+#include "ble_mgr.h"
 #include "netmgr.h"
 #include "board_com_api.h"
 #include "tdl_button_manage.h"
@@ -62,6 +63,7 @@ bool a100_system_resetting(void)
 // Run SDK state changes between yields so a reconnect in progress cannot
 // overwrite the transition to STATE_RESET. The SDK then re-enters binding.
 static unsigned pairing_queued;
+extern void a100_wifi_rebind_if_idle(void);
 
 bool a100_pairing_only(void)
 {
@@ -70,6 +72,7 @@ bool a100_pairing_only(void)
 
 void a100_pairing_finish(void)
 {
+    a100_ble_rebind_finish();
     a100_media_recheck_on_pair();
     __atomic_store_n(&pairing_queued, 0, __ATOMIC_RELEASE);
     a100_power_resume();
@@ -82,6 +85,7 @@ void a100_pairing_poll(void)
     if (!__atomic_exchange_n(&pairing_queued, 0, __ATOMIC_ACQ_REL)) return;
     tuya_iot_client_t *client = tuya_iot_client_get();
     if (!client || !tuya_iot_activated(client)) {
+        if (client) a100_wifi_rebind_if_idle();
         a100_pairing_finish();
         return;
     }
@@ -130,7 +134,7 @@ void a100_system_reset(void)
                     tal_kv_del("netinfo");
                     tuya_iot_client_t *client = tuya_iot_client_get();
                     if (!client || !tuya_iot_activated(client)) {
-                        a100_media_prepare_restart();
+                        a100_media_prepare_restart("local-reset");
                         tal_system_reset();
                         return;
                     }
@@ -161,6 +165,11 @@ void a100_clear_pairing(void)
     }
     a100_check_auth_kv(a100_system_resetting() ? "system-cleaned" : "key-unbind");
     PR_NOTICE("A100 reset: unbind");
+    // Snapshot before the prompt. A link arriving during playback belongs to the new session.
+    if (a100_pairing_only()) {
+        tuya_iot_client_t *client = tuya_iot_client_get();
+        if (client) a100_ble_rebind_begin(tuya_iot_activated(client));
+    }
     // Run on the application action thread, outside the button scan callback.
     tal_system_sleep(100);
     ai_audio_player_stop(AI_AUDIO_PLAYER_ALL);
@@ -182,8 +191,8 @@ void a100_clear_pairing(void)
         if (tuya_iot_activated(client)) {
             __atomic_store_n(&pairing_queued, 1, __ATOMIC_RELEASE);
         } else {
-            // Already waiting for a token. Leave the existing BLE/AP session running.
-            netmgr_conn_set(NETCONN_WIFI, NETCONN_CMD_RESET, NULL);
+            // The IoT loop can be blocked waiting for a token. Reuse its existing session.
+            a100_wifi_rebind_if_idle();
             a100_check_auth_kv("key-inactive");
             a100_pairing_finish();
         }
@@ -194,7 +203,7 @@ void a100_clear_pairing(void)
         // An inactive SDK client does not emit TUYA_EVENT_RESET_COMPLETE.
         netmgr_conn_set(NETCONN_WIFI, NETCONN_CMD_RESET, NULL);
         a100_check_auth_kv("inactive-reboot");
-        a100_media_prepare_restart();
+        a100_media_prepare_restart("inactive-reset");
         tal_system_reset();
         return;
     }
@@ -205,26 +214,37 @@ void a100_clear_pairing(void)
     }
 }
 
-void a100_finish_shutdown(void)
+static void finish_shutdown(bool low)
 {
     uint32_t elapsed = (uint32_t)tal_system_get_millisecond() - shutdown_at;
-    if (elapsed < 1600) {
-        tal_system_sleep(1600 - elapsed);
+    while (elapsed < 1600u) {
+        uint32_t remaining = 1600u - elapsed;
+        tal_system_sleep(low && remaining > 100u ? 100u : remaining);
+        if (low && !a100_low_discharging()) {
+            PR_NOTICE("A100 low shutdown cancelled during byebye");
+            return;
+        }
+        elapsed = (uint32_t)tal_system_get_millisecond() - shutdown_at;
     }
     a100_flush_volume(true);
+    if (low && !a100_low_confirm()) {
+        PR_NOTICE("A100 low shutdown cancelled after byebye");
+        return;
+    }
     TUYA_WAKEUP_SOURCE_BASE_CFG_T wake = {0};
     wake.source = TUYA_WAKEUP_SOURCE_GPIO;
     wake.wakeup_para.gpio_param.gpio_num = BOARD_BUTTON_PIN;
     wake.wakeup_para.gpio_param.level = TUYA_GPIO_WAKEUP_RISE;
     if (tkl_wakeup_source_set(&wake) != OPRT_OK) {
         PR_ERR("A100 wake setup failed, sleep cancelled");
+        if (low) return;
         __atomic_store_n(&long_action, 0, __ATOMIC_RELEASE);
         notify("Wake setup failed");
         return;
     }
 
     a100_shake_suspend(true);
-    a100_media_prepare_shutdown();
+    a100_media_prepare_shutdown(low ? "low-battery" : "power");
     PR_NOTICE("A100 deep sleep, wake GPIO46 rising");
     TDL_DISP_HANDLE_T display = tdl_disp_find_dev(DISPLAY_NAME);
     if (display) {
@@ -236,9 +256,37 @@ void a100_finish_shutdown(void)
     if (display) {
         tdl_disp_set_brightness(display, DISPLAY_DEFAULT_BRIGHTNESS);
     }
+    PR_ERR("A100 deep sleep returned");
+    if (low) return;
     __atomic_store_n(&long_action, 0, __ATOMIC_RELEASE);
     notify("Wake setup failed");
-    PR_ERR("A100 deep sleep returned");
+}
+
+void a100_finish_shutdown(void)
+{
+    finish_shutdown(false);
+}
+
+void a100_low_shutdown(void)
+{
+    unsigned expected = 0;
+    if (!__atomic_compare_exchange_n(&long_action, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
+    if (a100_font_block_import(true)) {
+        if (a100_low_storage_hold(true)) {
+            if (a100_low_confirm()) {
+                PR_NOTICE("A100 low battery shutdown");
+                a100_exit_chat();
+                a100_ui_low_power(true);
+                shutdown_at = (uint32_t)tal_system_get_millisecond();
+                finish_shutdown(true);
+                a100_ui_low_power(false);
+            }
+            a100_low_storage_hold(false);
+        }
+        a100_font_block_import(false);
+    }
+    __atomic_store_n(&long_action, 0, __ATOMIC_RELEASE);
 }
 
 // Runs on the action thread. Queued timeouts become stale on any new activity.
@@ -263,6 +311,16 @@ void a100_auto_sleep(uint32_t generation)
     a100_finish_shutdown();
     // A successful deep sleep resets the chip. Release on setup failure/return.
     a100_font_block_import(false);
+}
+
+void a100_start_chat(void)
+{
+    if (__atomic_load_n(&long_action, __ATOMIC_ACQUIRE)) return;
+    if (!tuya_iot_is_connected() || ai_mode_get_state() == AI_MODE_STATE_INVALID) {
+        ai_ui_disp_msg(AI_UI_DISP_A100_OFFLINE, NULL, 0);
+    } else if (ai_mode_get_state() != AI_MODE_STATE_LISTEN) {
+        ai_mode_handle_key(TDL_BUTTON_PRESS_SINGLE_CLICK, NULL);
+    }
 }
 
 static void on_key(char *name, TDL_BUTTON_TOUCH_EVENT_E event, void *arg)
@@ -303,10 +361,8 @@ static void on_key(char *name, TDL_BUTTON_TOUCH_EVENT_E event, void *arg)
             uint8_t leaving_chat = state >= AI_MODE_STATE_LISTEN && state <= AI_MODE_STATE_SPEAK;
             a100_exit_chat();
             ai_ui_disp_msg(AI_UI_DISP_NAV_BACK, &leaving_chat, 1);
-        } else if (!tuya_iot_is_connected() || ai_mode_get_state() == AI_MODE_STATE_INVALID) {
-            ai_ui_disp_msg(AI_UI_DISP_A100_OFFLINE, NULL, 0);
-        } else if (ai_mode_get_state() != AI_MODE_STATE_LISTEN) {
-            ai_mode_handle_key(TDL_BUTTON_PRESS_SINGLE_CLICK, NULL);
+        } else {
+            a100_start_chat();
         }
     }
 }

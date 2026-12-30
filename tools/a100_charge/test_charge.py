@@ -61,8 +61,44 @@ static void app_dp_power_update(int pct, int state) {
     reports++;
 }
 """
+        code += """
+static int shutdowns;
+static void a100_low_shutdown(void) { ++shutdowns; }
+"""
+        code += app[app.index("static unsigned power_snapshot"):app.index("static void __battery_refresh") - len("#endif\n\n")]
         code += app[app.index("static void __battery_refresh"):app.index("#else\nstatic void __battery_timer_cb")]
-        code += "#endif\nint main(void) { a100_power_task(NULL); return 1; }\n"
+        code += """
+#endif
+int main(void) {
+    power_policy(true, 4, 0);
+    assert(a100_power_snapshot() >> 16 == 5);
+    fake_clock += 4999;
+    power_policy(false, -1, 0);
+    assert(!shutdowns);
+    power_policy(false, -1, 1);
+    assert(!(a100_power_snapshot() >> 16));
+    power_policy(false, -1, 0);
+    assert(!(a100_power_snapshot() & 255));
+    power_policy(true, 5, 0);
+    assert((a100_power_snapshot() & 255) == 6 && !(a100_power_snapshot() >> 16));
+    power_policy(true, 4, 0);
+    power_policy(true, 4, 0);
+    assert(!(a100_power_snapshot() >> 16));
+    power_policy(true, -1, 0);
+    assert(!(a100_power_snapshot() & 255));
+    for (int i=0; i<3; ++i) {
+        fake_clock += 2000;
+        power_policy(true, 4, 0);
+    }
+    assert(a100_power_snapshot() >> 16 == 5);
+    fake_clock += 5000;
+    power_policy(false, -1, 0);
+    assert(shutdowns == 1);
+    power_policy(true, 70, 0);
+    a100_power_task(NULL);
+    return 1;
+}
+"""
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "charge"
             subprocess.run(["cc", "-std=c11", "-x", "c", "-", "-o", binary],

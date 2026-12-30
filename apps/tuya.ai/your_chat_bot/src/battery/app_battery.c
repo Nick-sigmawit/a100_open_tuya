@@ -26,6 +26,79 @@ static TIMER_ID         sg_battery_timer_id  = NULL;
 static uint8_t          sg_battery_percentage = 50;
 static volatile bool    sg_is_charging       = false;
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+// One atomic snapshot for both pages. Zero means no valid reading yet.
+static unsigned power_snapshot;
+static uint32_t low_since;
+static unsigned low_samples;
+static bool first_sample = true;
+
+unsigned a100_power_snapshot(void)
+{
+    return __atomic_load_n(&power_snapshot, __ATOMIC_ACQUIRE);
+}
+
+static void power_policy(bool sample, int percent, int charge)
+{
+    static int source = -1, level = -1;
+    static uint32_t last_attempt;
+    uint32_t now = tal_system_get_millisecond();
+    if (source != charge) {
+        source = charge;
+        level = -1;
+        low_samples = 0;
+    }
+    if (sample) {
+        level = percent;
+        if (charge != TDL_CHG_DISCHARGE || level < 0 || level >= 5) {
+            low_samples = 0;
+        } else if (low_samples < 3) {
+            ++low_samples;
+            if (first_sample) low_samples = 3;
+            if (low_samples == 3) {
+                low_since = now;
+                last_attempt = now;
+            }
+        }
+        first_sample = false;
+    }
+    if (charge != TDL_CHG_DISCHARGE) low_samples = 0;
+    unsigned seconds = 0;
+    if (low_samples == 3) {
+        uint32_t elapsed = now - low_since;
+        seconds = elapsed < 5000u ? 5u - elapsed / 1000u : 1u;
+    }
+    unsigned snapshot = (unsigned)(level + 1) | ((unsigned)(charge + 1) << 8) | (seconds << 16);
+    __atomic_store_n(&power_snapshot, snapshot, __ATOMIC_RELEASE);
+    if (seconds && now - low_since >= 5000u && now - last_attempt >= 1000u) {
+        last_attempt = now;
+        a100_low_shutdown();
+    }
+}
+
+bool a100_low_discharging(void)
+{
+    TDL_CHG_STATE_E state;
+    int charge = tdl_power_charger_get_state(sg_pwr, &state) == OPRT_OK ? (int)state : -1;
+    if (charge == TDL_CHG_DISCHARGE) return true;
+    power_policy(true, -1, charge);
+    return false;
+}
+
+bool a100_low_confirm(void)
+{
+    TDL_CHG_STATE_E state;
+    uint8_t percent;
+    int level = tdl_power_battery_get_percent(sg_pwr, &percent) == OPRT_OK ? percent : -1;
+    int charge = tdl_power_charger_get_state(sg_pwr, &state) == OPRT_OK ? (int)state : -1;
+    if (level >= 0 && level < 5 && charge == TDL_CHG_DISCHARGE) return true;
+    // Publish the new reading before restoring the page. A cancelled countdown
+    // must not reappear on the next UI tick.
+    power_policy(true, level, charge);
+    return false;
+}
+#endif
+
 static void __battery_refresh(bool sample_battery)
 {
     uint8_t         pct = 0;
@@ -37,7 +110,8 @@ static void __battery_refresh(bool sample_battery)
         // Require repeated readings for small fluctuations on the steep part of the curve.
         static int previous = -1;
         static int candidate = -1;
-        if (previous >= 0 && pct != previous && candidate != pct &&
+        if (previous >= 0 && (pct < 5) == (previous < 5) && (pct <= 10) == (previous <= 10) &&
+            pct != previous && candidate != pct &&
             (int)pct - previous < 3 && previous - (int)pct < 3) {
             candidate = pct;
             pct = previous;
@@ -55,6 +129,15 @@ static void __battery_refresh(bool sample_battery)
     }
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
     // Only transitions need an extra update. Keep pending DP retries at the ADC cadence.
+    power_policy(sample_battery, percent, charge);
+    unsigned current = a100_power_snapshot();
+    // The shutdown check can cancel synchronously with a newer sample.
+    if ((int)((current >> 8) & 255u) - 1 != charge || (sample_battery && (int)(current & 255u) - 1 != percent)) {
+        charge = (int)((current >> 8) & 255u) - 1;
+        percent = (int)(current & 255u) - 1;
+        if (charge >= 0) sg_is_charging = charge == TDL_CHG_CHARGING;
+        if (percent >= 0) sg_battery_percentage = percent;
+    }
     static int last_charge = -1;
     if (!sample_battery && (charge < 0 || charge == last_charge)) return;
     if (charge >= 0) last_charge = charge;

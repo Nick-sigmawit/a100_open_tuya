@@ -362,8 +362,21 @@ static OPERATE_RET album_event(FILE_DL_NOTIFY_TYPE_E event, void *info, char **e
 
 // The album index contains only validated device-generated paths. Delete from
 // the end so a failed operation leaves a consistent, retryable index.
+bool a100_album_hold(void)
+{
+    if (!album_io || !album_lock) return true;
+    tal_mutex_lock(album_io);
+    tal_mutex_lock(album_lock);
+    bool idle = !album_closed && !batch_active && !sink && !removal;
+    if (idle) album_closed = true;
+    tal_mutex_unlock(album_lock);
+    tal_mutex_unlock(album_io);
+    return idle;
+}
+
 void a100_album_resume(void)
 {
+    if (!album_io || !album_lock) return;
     tal_mutex_lock(album_io);
     tal_mutex_lock(album_lock);
     album_closed = false;

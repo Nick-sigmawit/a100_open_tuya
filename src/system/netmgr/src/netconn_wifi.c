@@ -62,6 +62,24 @@ netmgr_conn_wifi_t s_netmgr_wifi = {
         },
 };
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855 && ENABLE_BLUETOOTH
+// Serialize only an inactive key reset with the start of an AP/BLE handoff.
+static MUTEX_HANDLE rebind_gate;
+
+void a100_wifi_rebind_if_idle(void)
+{
+    if (!rebind_gate) return;
+    tal_mutex_lock(rebind_gate);
+    if (a100_ble_rebind_idle()) {
+        int rc = netmgr_conn_set(NETCONN_WIFI, NETCONN_CMD_RESET, NULL);
+        PR_NOTICE("A100 BLE inactive Wi-Fi reset rc=%d", rc);
+    } else {
+        PR_NOTICE("A100 BLE preserve current provisioning");
+    }
+    tal_mutex_unlock(rebind_gate);
+}
+#endif
+
 static void __netconn_wifi_connect_process(void *msg)
 {
     netmgr_wifi_msg_t  *wifi_msg = (netmgr_wifi_msg_t *)msg;
@@ -80,7 +98,19 @@ static void __netconn_wifi_connect_process(void *msg)
         /* ULP: keep awake while associating; released in __netconn_wifi_event
          * (TY_LP_NETCONN also self-releases via its 3min timeout). */
         tuya_dev_evt_notify(DEV_EVT_STA_CONNECT, ACTION_BEFORE, NULL);
-        tal_wifi_station_connect((int8_t *)wifi->conn.wifi_conn_info.ssid, (int8_t *)wifi->conn.wifi_conn_info.pswd);
+        OPERATE_RET rc = tal_wifi_station_connect((int8_t *)wifi->conn.wifi_conn_info.ssid,
+                                                  (int8_t *)wifi->conn.wifi_conn_info.pswd);
+        if (rc != OPRT_OK) {
+            PR_ERR("STA connect rejected rc=%d", rc);
+            tal_sw_timer_stop(wifi->conn.timer);
+            wifi->conn.stat = NETCONN_WIFI_CONN_REDAY;
+            wifi->conn.conn_fail_stat = WSS_CONN_FAIL;
+            wifi->conn.conn_fail_seq++;
+            wifi->base.status = NETMGR_LINK_DOWN;
+            tuya_dev_evt_notify(DEV_EVT_STA_CONNECT, ACTION_AFTER, NULL);
+            if (wifi->base.event_cb) wifi->base.event_cb(NETCONN_WIFI, wifi->base.status);
+            netcfg_stat_set(NETCFG_STAGE_CONN_AP, NETCFG_ERR_CANT_CONN_AP);
+        }
         break;
 
     case NETCONN_WIFI_MSG_DISCONNECT:
@@ -370,6 +400,12 @@ OPERATE_RET __netconn_wifi_netcfg_finish(int type, netcfg_info_t *info)
 {
     netmgr_conn_wifi_t *netmgr_wifi = &s_netmgr_wifi;
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855 && ENABLE_BLUETOOTH
+    // Close the rebind window before either AP or BLE writes new credentials.
+    if (rebind_gate) tal_mutex_lock(rebind_gate);
+    a100_ble_netcfg_state(false);
+    if (rebind_gate) tal_mutex_unlock(rebind_gate);
+#endif
     // save wifi info
     // clear first: this is a persistent global, and a shorter new SSID/pwd must
     // not leave a stale longer value behind (e.g. new "Pico" over old "Pico-Test").
@@ -514,6 +550,9 @@ OPERATE_RET netconn_wifi_open(void *config)
     TUYA_CALL_ERR_RETURN(tal_wifi_init(__netconn_wifi_event));
     TUYA_CALL_ERR_RETURN(tal_wifi_set_country_code(netmgr_wifi->ccode));
 
+#if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855 && ENABLE_BLUETOOTH
+    if (!rebind_gate) TUYA_CALL_ERR_LOG(tal_mutex_create_init(&rebind_gate));
+#endif
     // create a connect timer --- it will triggered by netcfg or set ssid&pswd
     TUYA_CALL_ERR_RETURN(tal_sw_timer_create(__netconn_wifi_conn_timer, netmgr_wifi, &netmgr_wifi->conn.timer));
     TUYA_CALL_ERR_RETURN(tal_event_subscribe(EVENT_RESET, "wifi", __wifi_reset_event_cb, SUBSCRIBE_TYPE_NORMAL));

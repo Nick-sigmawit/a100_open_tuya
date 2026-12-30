@@ -71,6 +71,9 @@ static void __app_ui_action_handle(AI_UI_ACTION_E action, uint8_t *data, uint32_
 {
     switch (action) {
 #if BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    case AI_UI_ACT_A100_START_CHAT:
+        a100_start_chat();
+        break;
     case AI_UI_ACT_A100_ROLE:
         a100_roles_action(data, len);
         break;

@@ -164,7 +164,12 @@ void a100_media_reset(void)
     tal_mutex_lock(lock);
     stopped = true;
     // A stopped worker cannot reach the normal stable checkpoint.
-    if (reader_enabled) tal_kv_del(BOOT_GUARD);
+    if (reader_enabled) {
+        int rc = tal_kv_del(BOOT_GUARD);
+        PR_NOTICE("A100 media guard source=roles-reset ready=1 delete rc=%d", rc);
+    } else {
+        PR_WARN("A100 media guard source=roles-reset ready=0 skip=workers");
+    }
     wanted = -1;
     invalidate();
     tal_mutex_unlock(lock);
@@ -779,7 +784,9 @@ static void process(int i, asset_t job)
 enum { PROBE = 3, MOUNT, DIRECTORY, WORKERS, SCAN, VFS_INIT, OLD_LFS_MOUNT, LFS_MOUNT };
 static bool checkpoint(uint8_t stage)
 {
-    if (tal_kv_set(BOOT_GUARD,&stage,sizeof(stage)) == OPRT_OK) return true;
+    int rc = tal_kv_set(BOOT_GUARD, &stage, sizeof(stage));
+    PR_NOTICE("A100 media guard stage=%u write rc=%d", stage, rc);
+    if (rc == OPRT_OK) return true;
     PR_WARN("A100 media cannot persist stage=%u",stage);
     return false;
 }
@@ -793,21 +800,41 @@ static bool begin_scan(void)
 {
     tal_mutex_lock(lock);
     bool run = !stopped && !restarting && checkpoint(SCAN);
+    if (stopped || restarting)
+        PR_NOTICE("A100 media guard scan skip=%s", stopped ? "stopped" : "restart");
     tal_mutex_unlock(lock);
     return run;
 }
 
-void a100_media_prepare_restart(void)
+static void prepare_guard(const char *source, bool shutdown)
 {
-    // A skipped/failed mount or incomplete worker startup keeps its evidence.
-    if (!mounted || !lock) return;
-    tal_mutex_lock(lock);
-    if (reader_enabled) {
+    // A worker can only exist after the media lock has been created.
+    if (lock) {
+        tal_mutex_lock(lock);
         restarting = true;
-        int rc = tal_kv_del(BOOT_GUARD);
-        PR_NOTICE("A100 media planned restart guard delete rc=%d", rc);
     }
-    tal_mutex_unlock(lock);
+    bool ready = lock && mounted && reader_enabled;
+    if (!shutdown && !ready) {
+        PR_WARN("A100 media guard source=%s mounted=%d lock=%d ready=0 skip=%s",
+                source, mounted, lock != NULL, !lock ? "no-lock" : !mounted ? "mount" : "workers");
+    } else {
+        int rc = tal_kv_del(BOOT_GUARD);
+        PR_NOTICE("A100 media guard source=%s mounted=%d lock=%d ready=%d delete rc=%d",
+                  source, mounted, lock != NULL, ready, rc);
+        if (rc == OPRT_OK && shutdown) PR_NOTICE("A100 media guard cleared on shutdown");
+        if (!shutdown) PR_NOTICE("A100 media planned restart guard delete rc=%d", rc);
+    }
+    if (lock) tal_mutex_unlock(lock);
+}
+
+void a100_media_prepare_restart(const char *source)
+{
+    prepare_guard(source, false);
+}
+
+void a100_media_prepare_shutdown(const char *source)
+{
+    prepare_guard(source, true);
 }
 
 // Called after a100_media_reset. Drain an in-flight download before removing its staging file.
@@ -826,6 +853,32 @@ bool a100_media_purge_roles(void)
     return ok;
 }
 
+static bool role_writing, power_hold;
+
+bool a100_low_storage_hold(bool hold)
+{
+    if (lock) {
+        tal_mutex_lock(lock);
+        if (hold && role_writing) {
+            tal_mutex_unlock(lock);
+            return false;
+        }
+        power_hold = hold;
+        tal_mutex_unlock(lock);
+    }
+    if (!hold) {
+        a100_album_resume();
+        return true;
+    }
+    if (a100_album_hold()) return true;
+    if (lock) {
+        tal_mutex_lock(lock);
+        power_hold = false;
+        tal_mutex_unlock(lock);
+    }
+    return false;
+}
+
 static void download_worker(void *arg)
 {
     // Keep scanning and TLS out of display startup and the power-on sound.
@@ -836,8 +889,9 @@ static void download_worker(void *arg)
     for (;;) {
         bool online = tuya_iot_is_connected() && !a100_volume_in_chat();
         tal_mutex_lock(lock);
-        int i = choose(online,now());
+        int i = power_hold ? -1 : choose(online,now());
         asset_t job;
+        role_writing = i >= 0;
         if (i >= 0) job = assets[i];
         bool reset = stopped;
         tal_mutex_unlock(lock);
@@ -850,22 +904,23 @@ static void download_worker(void *arg)
             tal_mutex_lock(role_io);
             if (valid(i,job.generation)) process(i,job);
             tal_mutex_unlock(role_io);
+            tal_mutex_lock(lock);
+            role_writing = false;
+            tal_mutex_unlock(lock);
         }
         if (boot_pending && now() - started >= 10000) {
             boot_pending = false;
-            if (tal_kv_del(BOOT_GUARD) == OPRT_OK) PR_NOTICE("A100 media boot stable");
-            else PR_WARN("A100 media boot guard retained");
+            tal_mutex_lock(lock);
+            if (!restarting && !stopped) {
+                int rc = tal_kv_del(BOOT_GUARD);
+                PR_NOTICE("A100 media guard source=stable ready=%d delete rc=%d", reader_enabled, rc);
+                if (rc == OPRT_OK) PR_NOTICE("A100 media boot stable");
+                else PR_WARN("A100 media boot guard retained");
+            }
+            tal_mutex_unlock(lock);
         }
         tal_system_sleep(i < 0 ? 200 : job.scan ? 15 : 250);
     }
-}
-
-// Only a deliberate power-key shutdown authorizes another attempt after
-// a failed probe. Automatic resets must continue to skip the mount.
-void a100_media_prepare_shutdown(void)
-{
-    if (tal_kv_del(BOOT_GUARD) == OPRT_OK)
-        PR_NOTICE("A100 media guard cleared on shutdown");
 }
 
 extern int qflash_init(void);
@@ -939,9 +994,15 @@ static void mount_media(void)
     if (!checkpoint(WORKERS)) return;
     mounted = true;
     PR_NOTICE("A100 media mounted");
-    if (tal_mutex_create_init(&lock) || tal_mutex_create_init(&role_io)) return;
+    if (tal_mutex_create_init(&lock) || tal_mutex_create_init(&role_io)) {
+        PR_WARN("A100 media guard stage=6 skip=mutex");
+        return;
+    }
     assets = tal_psram_malloc(ITEMS * sizeof(*assets));
-    if (!assets) return;
+    if (!assets) {
+        PR_WARN("A100 media guard stage=6 skip=allocation");
+        return;
+    }
     memset(assets,0,ITEMS * sizeof(*assets));
     for (unsigned i = 0; i < ITEMS; ++i) assets[i].file = i;
     THREAD_CFG_T cfg = {.thrdname="a100_media",.stackDepth=14336,.priority=THREAD_PRIO_2};
@@ -957,6 +1018,7 @@ static void mount_media(void)
         a100_album_init();
         tal_mutex_lock(lock);
         reader_enabled = true;
+        PR_NOTICE("A100 media guard workers ready=1");
         tal_mutex_unlock(lock);
         a100_shake_init();
     }

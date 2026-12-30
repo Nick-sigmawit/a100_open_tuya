@@ -15,6 +15,7 @@
 #include "a100_media.h"
 
 #include "a100_images.h"
+#include "a100_status_art.h"
 #include "tdl_display_manage.h"
 #include "netmgr.h"
 #include "tal_wifi.h"
@@ -52,9 +53,7 @@ typedef enum { HOME, SETTINGS, QUICK, GUIDE, ABOUT,
 static struct {
     lv_obj_t *panel, *toast, *message, *frame, *volume_bar, *volume_text, *about_ip, *about_memory;
     lv_obj_t *wifi_icon, *wifi_text, *battery, *battery_unknown;
-    const lv_image_dsc_t *battery_images[7];
     uint8_t percent, charge;
-    const lv_image_dsc_t *wifi_images[6];
     page_t pages[5];
     unsigned depth;
     int32_t system_scroll;
@@ -69,9 +68,15 @@ static struct {
     lv_point_t origin;
 } ui = {.percent = 0xff, .charge = 0xff, .brightness = 50, .autoplay = true, .seconds = 10};
 
+static bool low_power_screen, low_charge_cancel;
+static struct {
+    lv_obj_t *layer, *caption, *seconds;
+    lv_image_dsc_t image;
+} protection;
+
 static page_t page(void)
 {
-    return ui.pages[ui.depth];
+    return low_power_screen ? POWER : ui.pages[ui.depth];
 }
 
 static void push(page_t next)
@@ -106,7 +111,8 @@ static const lv_image_dsc_t *frames[2];
 static const lv_image_dsc_t *decode_art(const a100_art_t *art, lv_image_dsc_t *img)
 {
     size_t count = art->w * art->h;
-    uint16_t *dst = tal_psram_malloc(count * sizeof(*dst));
+    size_t bytes = count * sizeof(uint16_t);
+    uint16_t *dst = tal_psram_malloc(bytes);
     if (!dst) {
         PR_ERR("A100 artwork allocation failed");
         return NULL;
@@ -114,7 +120,7 @@ static const lv_image_dsc_t *decode_art(const a100_art_t *art, lv_image_dsc_t *i
     *img = (lv_image_dsc_t){
         .header = {.magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_RGB565,
                    .w = art->w, .h = art->h, .stride = art->w * 2},
-        .data_size = count * sizeof(*dst), .data = (uint8_t *)dst,
+        .data_size = bytes, .data = (uint8_t *)dst,
     };
     const uint16_t *src = art->runs;
     while (count) {
@@ -266,12 +272,19 @@ static void charger_update(uint8_t state)
 {
     if (state > 2) return;
     if (state == 0) {
+        low_charge_cancel = false;
         // The board already debounces both pins. Re-arm even after a manual dismissal.
         hide_charger();
         charger.plugged = charger.announced = charger.full_seen = false;
         return;
     }
     bool inserted = !charger.plugged;
+    if (low_charge_cancel || protection.layer || low_power_screen) {
+        // This insertion cancels protection. Reveal the original page directly.
+        low_charge_cancel = false;
+        charger.plugged = true;
+        return;
+    }
     bool full = state == 2;
     bool announce = inserted || (full && charger.announced && !charger.full_seen);
     charger.plugged = true;
@@ -378,25 +391,262 @@ static lv_obj_t *slider(int y, uint8_t initial, int min, int max, lv_obj_t *valu
     return bar;
 }
 
+static unsigned wifi_level(const guided_wechat_device_state_t *net)
+{
+    if (!net->activated) return 0;
+    if (!net->link_up) return 1;
+    int8_t rssi;
+    if (tal_wifi_station_get_conn_ap_rssi(&rssi) != OPRT_OK || rssi >= 0)
+        return 2; // Connected, RSSI unavailable: use the weakest connected icon.
+    return rssi >= -50 ? 5 : rssi >= -60 ? 4 : rssi >= -70 ? 3 : 2;
+}
+
+extern unsigned a100_power_snapshot(void);
+static lv_obj_t *status_bar, *clock_text, *wifi_status, *battery_status, *warning;
+static unsigned signal_level;
+static lv_obj_t *date_text, *start_button, *start_caption;
+static bool empty_home, chat_tap;
+typedef enum { HOME_UNPAIRED, HOME_WIFI_DOWN, HOME_CLOUD_DOWN, HOME_ONLINE } home_network_t;
+static home_network_t home_network;
+static bool media_pending, home_frame_visible;
+
+static home_network_t home_connection(const guided_wechat_device_state_t *net)
+{
+    if (!net->activated) return HOME_UNPAIRED;
+    if (!net->link_up) return HOME_WIFI_DOWN;
+    return net->cloud_online ? HOME_ONLINE : HOME_CLOUD_DOWN;
+}
+
+static void show_connection_issue(void)
+{
+    if (home_network == HOME_CLOUD_DOWN) {
+        label(ui.panel, TR("云端连接中", "Connecting to cloud", "클라우드 연결 중", "クラウド接続中"),
+              300, 0, 0x303030);
+    } else if (home_network == HOME_ONLINE) {
+        label(ui.panel, TR("语音连接中…", "Connecting to voice…", "음성 연결 중…", "音声接続中…"),
+              310, 0, 0x303030);
+    } else {
+        image_at(&art_wifi_dis_large, 127, 127);
+    }
+}
+
+enum { START_X = 108, START_Y = 238, START_W = 144, START_H = 38 };
+static const lv_image_dsc_t *const wifi_images[] = {
+    &a100_wifi_not_config_alpha_20x17, &a100_wifi_disconnect_alpha_21x19,
+    &a100_wifi_connected_1_alpha_20x15, &a100_wifi_connected_2_alpha_20x15,
+    &a100_wifi_connected_3_alpha_20x15, &a100_wifi_connected_4_alpha_20x15,
+};
+static const lv_image_dsc_t *const battery_images[] = {
+    &a100_bat_level_0_alpha_26x13, &a100_bat_level_1_alpha_26x13,
+    &a100_bat_level_2_alpha_26x13, &a100_bat_level_3_alpha_26x13,
+    &a100_bat_level_4_alpha_26x13, &a100_bat_level_5_alpha_26x13,
+    &a100_bat_charging_alpha_26x13,
+};
+
+static void status_icon(lv_obj_t *target, const lv_image_dsc_t *image)
+{
+    if (target && image->data && lv_image_get_src(target) != image)
+        lv_image_set_src(target, image);
+}
+
+static void update_battery_icon(lv_obj_t *target, unsigned snapshot)
+{
+    unsigned percent = (snapshot & 255u) - 1u;
+    unsigned charge = ((snapshot >> 8) & 255u) - 1u;
+    unsigned level = charge == 1 ? 6 : percent > 100 ? 0 : percent >= 90 ? 5 :
+                     percent >= 70 ? 4 : percent >= 50 ? 3 : percent >= 30 ? 2 :
+                     percent >= 10 ? 1 : 0;
+    status_icon(target, battery_images[level]);
+}
+
+#define HOME_INK 0x432b22
+static void status_init(void)
+{
+    status_bar = box(lv_screen_active(), 360, 360, 0, 0);
+    lv_obj_set_style_bg_opa(status_bar, LV_OPA_TRANSP, 0);
+    clock_text = label(status_bar, "", 240, 0, HOME_INK);
+    lv_obj_align(clock_text, LV_ALIGN_TOP_MID, 0, 49);
+    date_text = label(status_bar, "", 220, 0, HOME_INK);
+    lv_obj_align(date_text, LV_ALIGN_TOP_MID, 0, 103);
+    start_button = box(status_bar, START_W, START_H, START_Y, 0);
+    lv_obj_set_style_bg_opa(start_button, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(start_button, 1, 0);
+    lv_obj_set_style_border_color(start_button, lv_color_hex(HOME_INK), 0);
+    start_caption = label(start_button, "", START_W - 8, 0, HOME_INK);
+
+    wifi_status = lv_image_create(status_bar);
+    battery_status = lv_image_create(status_bar);
+    lv_obj_align(wifi_status, LV_ALIGN_TOP_MID, -24, 22);
+    lv_obj_align(battery_status, LV_ALIGN_TOP_MID, 24, 23);
+    lv_obj_set_style_text_font(clock_text, &lv_font_montserrat_48, 0);
+    warning = box(lv_screen_active(), 256, 36, 324, 0x8e341c);
+    lv_obj_set_style_radius(warning, 12, 0);
+    lv_obj_t *caption = label(warning, "", 248, 0, WHITE);
+    lv_obj_set_style_text_line_space(caption, 0, 0);
+    lv_obj_add_flag(warning, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void set_status_text(lv_obj_t *obj, const char *text)
+{
+    if (strcmp(lv_label_get_text(obj), text)) lv_label_set_text(obj, text);
+}
+
+static bool chat_available(void)
+{
+    return page() == HOME && empty_home && !media_pending && home_network != HOME_UNPAIRED;
+}
+
+static void show_widget(lv_obj_t *widget, bool visible)
+{
+    if (visible) lv_obj_remove_flag(widget, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(widget, LV_OBJ_FLAG_HIDDEN);
+}
+
+// The charging artwork is RGB565 on black. Its green channel captures
+// both the white bolt and the soft glow. Compact the private copy in place.
+static void protection_mask(lv_image_dsc_t *image)
+{
+    uint16_t *pixels = (uint16_t *)image->data;
+    uint8_t *alpha = (uint8_t *)pixels;
+    size_t count = image->header.w * image->header.h;
+    for (size_t i = 0; i < count; ++i) {
+        unsigned intensity = (pixels[i] >> 5) & 63u;
+        alpha[i] = intensity >= 58u ? LV_OPA_COVER : (intensity * 255u + 29u) / 58u;
+    }
+    image->header.cf = LV_COLOR_FORMAT_A8;
+    image->header.stride = image->header.w;
+    image->data_size = count;
+}
+
+static void update_protection(unsigned state)
+{
+    unsigned seconds = state >> 16;
+    bool show = seconds && page() != POWER;
+    if (!show) {
+        if (protection.layer) {
+            low_charge_cancel = ((state >> 8) & 255u) > 1u;
+            lv_obj_delete(protection.layer);
+            if (protection.image.data) {
+                lv_image_cache_drop(&protection.image);
+                tal_psram_free((void *)protection.image.data);
+            }
+            memset(&protection, 0, sizeof(protection));
+        }
+        return;
+    }
+    if (!protection.layer) {
+        hide_charger();
+        ui.pressed = chat_tap = false;
+        protection.layer = box(lv_layer_top(), 360, 360, 0, 0);
+        lv_obj_add_flag(protection.layer, LV_OBJ_FLAG_CLICKABLE);
+        if (decode_art(&art_charging_icon, &protection.image)) {
+            protection_mask(&protection.image);
+            lv_obj_t *icon = lv_image_create(protection.layer);
+            lv_image_set_src(icon, &protection.image);
+            lv_obj_set_style_image_recolor(icon, lv_color_hex(0xff3b30), 0);
+            lv_obj_set_style_image_recolor_opa(icon, LV_OPA_COVER, 0);
+            lv_obj_center(icon);
+        }
+        protection.caption = label(protection.layer, "", 248, 0, 0xff3b30);
+        lv_obj_align(protection.caption, LV_ALIGN_TOP_MID, 0, 273);
+        lv_obj_set_style_text_line_space(protection.caption, 0, 0);
+        protection.seconds = label(protection.layer, "", 100, 0, 0xff3b30);
+        lv_obj_set_style_text_font(protection.seconds, &lv_font_montserrat_24, 0);
+        lv_obj_align(protection.seconds, LV_ALIGN_TOP_MID, 0, 321);
+    }
+    set_status_text(protection.caption, TR("电量过低，即将关机", "Low battery\nPowering off",
+                                            "배터리 부족\n곧 전원 끄기", "電池残量低下\nまもなく電源オフ"));
+    char text[16];
+    snprintf(text, sizeof(text), "%us", seconds);
+    set_status_text(protection.seconds, text);
+}
+
+static void update_warning(unsigned state)
+{
+    if (low_power_screen || (state >> 16)) {
+        lv_obj_add_flag(warning, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    int percent = (int)(state & 255) - 1;
+    int charge = (int)((state >> 8) & 255) - 1;
+    bool home_ready = page() == HOME && (empty_home || home_frame_visible);
+    bool remind = charge == 0 && percent >= 5 && percent <= 10 && home_ready;
+    if (remind) {
+        int y = 290;
+        int height = 54;
+        if (lv_obj_get_style_height(warning, 0) != height) lv_obj_set_height(warning, height);
+        lv_obj_t *caption = lv_obj_get_child(warning, 0);
+        lv_opa_t opacity = LV_OPA_TRANSP;
+        if (lv_obj_get_style_bg_opa(warning, 0) != opacity)
+            lv_obj_set_style_bg_opa(warning, opacity, 0);
+        lv_color_t ink = lv_color_hex(0xff8000);
+        if (!lv_color_eq(lv_obj_get_style_text_color(caption, 0), ink))
+            lv_obj_set_style_text_color(caption, ink, 0);
+        if (lv_obj_get_style_y(warning, 0) != y) lv_obj_set_y(warning, y);
+        const char *message = TR("电量低，请充电", "Low battery,\ncharge", "배터리 부족,\n충전하세요",
+                                 "電池残量低下、\n充電してください");
+        set_status_text(caption, message);
+        lv_obj_remove_flag(warning, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(warning, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void status_update(void)
+{
+    unsigned state = a100_power_snapshot();
+    update_warning(state);
+    bool show = page() == HOME && empty_home;
+    static bool fast_touch;
+    if (fast_touch != show) {
+        fast_touch = show;
+        for (lv_indev_t *input = lv_indev_get_next(NULL); input; input = lv_indev_get_next(input)) {
+            if (lv_indev_get_type(input) != LV_INDEV_TYPE_POINTER) continue;
+            lv_timer_t *timer = lv_indev_get_read_timer(input);
+            if (timer) lv_timer_set_period(timer, show ? 15 : LV_INDEV_REFR_PERIOD);
+        }
+    }
+    if (!show) {
+        lv_obj_add_flag(status_bar, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    lv_obj_remove_flag(status_bar, LV_OBJ_FLAG_HIDDEN);
+    bool paired = home_network != HOME_UNPAIRED;
+    POSIX_TM_S tm = {0};
+    bool synced = paired && tal_time_check_time_sync() == OPRT_OK &&
+                  tal_time_get_local_time_custom(0, &tm) == OPRT_OK;
+    show_widget(clock_text, synced);
+    show_widget(date_text, synced);
+    show_widget(start_button, chat_available());
+    status_icon(wifi_status, wifi_images[signal_level]);
+    update_battery_icon(battery_status, state);
+    if (!paired) return;
+    set_status_text(start_caption, TR("开始聊天", "Start chat", "대화 시작", "会話を開始"));
+    if (!synced) return;
+    char text[32];
+    snprintf(text, sizeof(text), "%02d:%02d", tm.tm_hour, tm.tm_min);
+    set_status_text(clock_text, text);
+    const char *format = TR("%d月%d日", "%02d/%02d", "%d월 %d일", "%d月%d日");
+    if (active_language == A100_KR) {
+        lv_font_glyph_dsc_t glyph = {0};
+        if (!lv_font_get_glyph_dsc(page_font(), &glyph, 0xc6d4, 0) || glyph.is_placeholder ||
+            !lv_font_get_glyph_dsc(page_font(), &glyph, 0xc77c, 0) || glyph.is_placeholder)
+            format = "%02d/%02d";
+    }
+    snprintf(text, sizeof(text), format, tm.tm_mon + 1, tm.tm_mday);
+    set_status_text(date_text, text);
+}
+
 static void quick_wifi(const guided_wechat_device_state_t *net)
 {
     if (!ui.wifi_icon) {
         return;
     }
-    unsigned level = net->activated ? 1 : 0;
-    if (net->link_up) {
-        int8_t rssi;
-        level = 2;
-        if (tal_wifi_station_get_conn_ap_rssi(&rssi) == OPRT_OK) {
-            level = rssi >= -50 ? 5 : rssi >= -60 ? 4 : rssi >= -70 ? 3 : 2;
-        }
-    }
+    unsigned level = signal_level;
     const char *status = level >= 2 ? TR("WiFi已连接", "Wi-Fi Connected", "WiFi 연결됨", "Wi-Fi接続済み") :
                          level == 1 ? TR("WiFi已断开", "Wi-Fi Disconnected", "WiFi 연결 끊김", "Wi-Fi切断") :
                                       TR("WiFi未配置", "Wi-Fi Not Configured", "WiFi 미설정", "Wi-Fi未設定");
-    if (ui.wifi_images[level] && lv_image_get_src(ui.wifi_icon) != ui.wifi_images[level]) {
-        lv_image_set_src(ui.wifi_icon, ui.wifi_images[level]);
-    }
+    status_icon(ui.wifi_icon, wifi_images[level]);
     if (strcmp(lv_label_get_text(ui.wifi_text), status)) {
         lv_label_set_text(ui.wifi_text, status);
     }
@@ -408,13 +658,9 @@ static void quick_battery(void)
         return;
     }
     // DP112 follows TDL_CHG_STATE_E (discharging, charging, full).
-    bool unknown = ui.percent > 100 && ui.charge != 1 && ui.charge != 2;
-    unsigned level = ui.charge == 1 ? 6 : unknown ? 0 : ui.percent >= 90 ? 5 :
-                     ui.percent >= 70 ? 4 : ui.percent >= 50 ? 3 : ui.percent >= 30 ? 2 :
-                     ui.percent >= 10 ? 1 : 0;
-    if (ui.battery_images[level]) {
-        lv_image_set_src(ui.battery, ui.battery_images[level]);
-    }
+    unsigned snapshot = a100_power_snapshot();
+    bool unknown = (snapshot & 255u) == 0;
+    update_battery_icon(ui.battery, snapshot);
     if (unknown) {
         lv_obj_remove_flag(ui.battery_unknown, LV_OBJ_FLAG_HIDDEN);
     } else {
@@ -463,27 +709,15 @@ static void shortcuts(void)
     lv_label_set_text_fmt(ui.volume_text, "%d", ui.volume);
     ui.volume_bar = slider(224, ui.volume, 0, 100, ui.volume_text);
     ai_ui_notify_action(AI_UI_ACT_READ_VOLUME, NULL, 0);
-    const a100_art_t *icons[] = {&art_wifi_not_config_alpha, &art_wifi_disconnect_alpha,
-                                 &art_wifi_connected_1_alpha, &art_wifi_connected_2_alpha,
-                                 &art_wifi_connected_3_alpha, &art_wifi_connected_4_alpha};
-    for (unsigned i = 0; i < sizeof(icons) / sizeof(icons[0]); ++i) {
-        ui.wifi_images[i] = unpack(icons[i]);
-    }
     ui.wifi_icon = lv_image_create(ui.panel);
     lv_obj_align(ui.wifi_icon, LV_ALIGN_TOP_LEFT, 90, 280);
     ui.wifi_text = label(ui.panel, "", LV_SIZE_CONTENT, 0, 0xcccccc);
     lv_obj_align(ui.wifi_text, LV_ALIGN_TOP_LEFT, 120, 280);
     guided_wechat_device_state_t net;
     guided_wechat_state_read(&net);
+    signal_level = wifi_level(&net);
     quick_wifi(&net);
 
-    const a100_art_t *battery_icons[] = {
-        &art_bat_level_0_alpha, &art_bat_level_1_alpha, &art_bat_level_2_alpha, &art_bat_level_3_alpha,
-        &art_bat_level_4_alpha, &art_bat_level_5_alpha, &art_bat_charging_alpha,
-    };
-    for (unsigned i = 0; i < sizeof(battery_icons) / sizeof(battery_icons[0]); ++i) {
-        ui.battery_images[i] = unpack(battery_icons[i]);
-    }
     ui.battery = lv_image_create(ui.panel);
     lv_obj_align(ui.battery, LV_ALIGN_TOP_MID, 0, 320);
     ui.battery_unknown = box(ui.panel, 8, 2, 326, 0x07cd4c);
@@ -967,7 +1201,6 @@ static void release_role_image(void)
 
 #include "a100_chat_hints.h"
 
-static bool media_pending;
 
 static void clear_panel(void);
 
@@ -999,6 +1232,8 @@ static void album_select(int step)
     if (*pos >= count) *pos = count ? count - 1 : 0;
     if (count && step) *pos = (*pos + count + step) % count;
     selected_id = count ? a100_album_at(gif, *pos) : 0;
+    empty_home = page() == HOME && !selected_id;
+    if (!empty_home) lv_obj_add_flag(status_bar, LV_OBJ_FLAG_HIDDEN);
     delete_press_id = 0;
     if (manager() && album_controls) lv_obj_add_flag(album_controls, LV_OBJ_FLAG_HIDDEN);
     if (!selected_id) {
@@ -1008,6 +1243,7 @@ static void album_select(int step)
         if (page() == HOME) {
             lv_obj_set_style_bg_color(ui.panel, lv_color_hex(YELLOW), 0);
             image_at(&art_no_pic_icon, 108, 137);
+            status_update();
         } else {
             label(ui.panel, gif ? TR("暂无动画", "No animations", "동화상 없음", "アニメーションなし") : TR("暂无图片", "No pictures", "사진 없음", "画像なし"),
                   240, 0, WHITE);
@@ -1110,6 +1346,7 @@ static void album_poll(void)
 static void clear_panel(void)
 {
     media_pending = false;
+    home_frame_visible = false;
     prefetched_id = 0;
     album_controls = NULL;
     delete_press_id = 0;
@@ -1226,7 +1463,7 @@ static void shake_tick(void)
 
 static void update_role_image(void)
 {
-    if (page() == TALK && ui.chat == 4) return;
+    if (page() == TALK && (ui.chat == 4 || home_network != HOME_ONLINE)) return;
     if (page() == ROLE && !ui.online) return;
     if (page() != ROLE && page() != TALK && !gallery()) return;
     bool missing = false;
@@ -1275,6 +1512,10 @@ static void update_role_image(void)
         role_image = image;
         role_widget = full_frame(ui.panel, image, &role_descriptor);
         lv_obj_move_to_index(role_widget, 0);
+        if (page() == HOME) {
+            home_frame_visible = true;
+            update_warning(a100_power_snapshot());
+        }
         next_frame = lv_tick_get() + 100;
     } else if (role_image && role_image->animation && (int32_t)(lv_tick_get() - next_frame) >= 0) {
         int delay = a100_media_next(role_image);
@@ -1355,10 +1596,16 @@ static void role_tap(int x, int y)
 static void draw(void)
 {
     page_t p = page();
-    ui.dirty = ui.pressed = false;
+    ui.dirty = ui.pressed = chat_tap = false;
     static page_t previous_page;
     bool same_page = previous_page == p;
     previous_page = p;
+    // The warning is a screen sibling, so panel cleanup cannot hide it.
+    if (!same_page) {
+        home_frame_visible = false;
+        if (p == HOME) empty_home = false;
+        update_warning(a100_power_snapshot());
+    }
     if (same_page && p == ROLE && ui.online && role_image && role_present(preview)) {
         // Child zero is the current full-screen image. Replace only the controls.
         while (lv_obj_get_child_count(ui.panel) > 1)
@@ -1366,11 +1613,12 @@ static void draw(void)
         role_picker();
         return;
     }
-    if (same_page && p == TALK && ui.chat != 4) {
+    if (same_page && p == TALK && ui.chat != 4 && home_network == HOME_ONLINE) {
         request_chat();
         return;
     }
     PR_NOTICE("A100 UI page=%d chat=%d", p, ui.chat);
+    if (p != HOME) lv_obj_add_flag(status_bar, LV_OBJ_FLAG_HIDDEN);
     if (p == HOME) {
         // Keep the outgoing scene until update_role_image can swap in the first
         // decoded frame. album_select handles the actual empty-album artwork.
@@ -1387,7 +1635,7 @@ static void draw(void)
     a100_media_request(-1, -1);
     if (p == ROLE && !ui.online) {
         lv_obj_set_style_bg_color(ui.panel, lv_color_hex(WHITE), 0);
-        image_at(&art_wifi_dis_large, 127, 127);
+        show_connection_issue();
         return;
     }
     uint32_t bg = (p == TALK || p == GUIDE || p == NO_NETWORK) ? WHITE : 0;
@@ -1401,7 +1649,7 @@ static void draw(void)
         album_select(0);
         return;
     case NO_NETWORK:
-        image_at(&art_wifi_dis_large, 127, 127);
+        show_connection_issue();
         return;
     case RESET_CONFIRM:
         reset_confirmation();
@@ -1409,6 +1657,10 @@ static void draw(void)
     case HOME: // Handled before clearing the outgoing scene.
         return;
     case TALK:
+        if (home_network != HOME_ONLINE) {
+            show_connection_issue();
+            return;
+        }
         if (ui.chat == 4) {
             label(ui.panel, TR("语音连接中…", "Connecting to voice…", "음성 연결 중…", "音声接続中…"), 310, 0, 0x303030);
             return;
@@ -1463,10 +1715,22 @@ static void draw(void)
     }
 }
 
+static bool in_chat_button(int x, int y)
+{
+    const int margin = 12;
+    return x >= START_X - margin && x < START_X + START_W + margin &&
+           y >= START_Y - margin && y < START_Y + START_H + margin;
+}
+
 static void tap(int x, int y)
 {
     page_t p = page();
-    if (p == QUICK) {
+    if (chat_tap && chat_available() && in_chat_button(x, y)) {
+        guided_wechat_device_state_t net;
+        guided_wechat_state_read(&net);
+        if (home_connection(&net) != HOME_UNPAIRED)
+            ai_ui_notify_action(AI_UI_ACT_A100_START_CHAT, NULL, 0);
+    } else if (p == QUICK) {
         if (y >= 64 && y < 116 && ((x >= 30 && x < 150) || (x >= 188 && x < 308))) {
             if (ui.animation == (x >= 188)) {
                 return;
@@ -1529,6 +1793,7 @@ static void touch(lv_event_t *event)
         delete_press_id = manager() && album_controls && !media_pending && !deleting_id &&
                           in_album_button(DELETE_X, point.x, point.y) ? shown_id : 0;
         role_tap_candidate = inside_role_button(point.x, point.y);
+        chat_tap = chat_available() && in_chat_button(point.x, point.y);
         ui.origin = point;
         ui.pressed = true;
         return;
@@ -1584,6 +1849,8 @@ static void touch(lv_event_t *event)
         } else if (page() == HOME || page() == TALK || page() == SETTINGS) {
             push(QUICK);
         }
+    } else if (page() == HOME && empty_home && abs(dx) <= 22 && abs(dy) <= 22) {
+        tap(point.x, point.y);
     } else if (abs(dx) <= 12 && abs(dy) <= 12) {
         if (page() != ROLE || !roles.occupied || role_tap_candidate) tap(point.x, point.y);
     }
@@ -1592,7 +1859,18 @@ static void refresh_network(void)
 {
     guided_wechat_device_state_t net;
     guided_wechat_state_read(&net);
-    bool online = net.cloud_online && net.activated;
+    home_network_t next = home_connection(&net);
+    if (next != home_network) {
+        chat_tap = false;
+        if (page() == TALK) ui.dirty = true;
+        if (page() == ROLE) ui.dirty = true;
+        if (page() == NO_NETWORK) {
+            if (next == HOME_ONLINE) back();
+            else ui.dirty = true;
+        }
+        home_network = next;
+    }
+    bool online = next == HOME_ONLINE;
     // Provisioning runs in the background. Network changes never replace the home screen.
     if (online && ui.priority == 2) {
         ui.priority = 0;
@@ -1600,9 +1878,14 @@ static void refresh_network(void)
     }
     if (page() != POWER) {
         if (!online && ui.online && ui.chat) {
+            bool was_talking = page() == TALK;
             ui.chat = 0;
             ui.depth = 0;
             ui.dirty = true;
+            if (was_talking && next != HOME_ONLINE) {
+                ui.offline_at = lv_tick_get();
+                push(NO_NETWORK);
+            }
         } else if (online && !ui.online && ui.chat && !ui.depth) {
             push(TALK);
         }
@@ -1616,6 +1899,7 @@ static void refresh_network(void)
     }
     ui.online = online;
     refresh_about_ip();
+    signal_level = wifi_level(&net);
     quick_wifi(&net);
 }
 
@@ -1648,6 +1932,10 @@ static void apply_font(lv_font_t *font, uint8_t *bytes, size_t size, uint8_t lan
         lv_obj_set_style_text_font(charger.caption, page_font(), 0);
         lv_label_set_text(charger.caption, charger_text());
     }
+    lv_obj_set_style_text_font(date_text, page_font(), 0);
+    lv_obj_set_style_text_font(start_caption, page_font(), 0);
+    lv_obj_set_style_text_font(lv_obj_get_child(warning, 0), page_font(), 0);
+    if (protection.caption) lv_obj_set_style_text_font(protection.caption, page_font(), 0);
     lv_obj_set_style_text_font(ui.message, page_font(), 0);
     lv_obj_set_height(ui.message, page_font()->line_height);
     if (external_font_24) {
@@ -1739,7 +2027,7 @@ static void poll_sleep(void)
 {
     uint32_t generation = __atomic_load_n(&idle_generation, __ATOMIC_RELAXED);
     uint32_t delay = sleep_minutes[sleep_index] * 60000u;
-    if (!delay || page() == POWER || ui.chat || pending_language || (page() == ROLE && roles.status == ROLE_SWITCHING) ||
+    if (!delay || page() == POWER || protection.layer || ui.chat || pending_language || (page() == ROLE && roles.status == ROLE_SWITCHING) ||
         deleting_id || a100_font_busy() || generation != idle_seen) {
         idle_since = lv_tick_get();
         idle_seen = generation;
@@ -1755,6 +2043,7 @@ static void tick(lv_timer_t *timer)
 {
     (void)timer;
     service_language();
+    update_protection(a100_power_snapshot());
     charger_tick();
     if (lv_display_get_inactive_time(NULL) < 60) a100_idle_activity();
     if ((page() == ROLE && ui.dirty) || lv_tick_elaps(ui.poll_at) >= 500) {
@@ -1762,6 +2051,8 @@ static void tick(lv_timer_t *timer)
         poll_sleep();
         refresh_about_memory();
         refresh_network();
+        status_update();
+        quick_battery();
     }
     if (page() == ROLE) {
         uint32_t elapsed = lv_tick_elaps(role_feedback_at);
@@ -1800,6 +2091,27 @@ static void tick(lv_timer_t *timer)
     }
 }
 
+void a100_ui_low_power(bool show)
+{
+    lv_vendor_disp_lock();
+    if (ui.panel && low_power_screen != show) {
+        low_power_screen = show;
+        if (!show && ((a100_power_snapshot() >> 8) & 255u) > 1u) low_charge_cancel = true;
+        if (show) {
+            hide_charger();
+            lv_obj_add_flag(ui.toast, LV_OBJ_FLAG_HIDDEN);
+            ui.priority = 0;
+        }
+        // Keep the underlying page stack intact, even at maximum depth.
+        ui.dirty = true;
+        unsigned state = a100_power_snapshot();
+        update_protection(state);
+        update_warning(state);
+        if (show) draw();
+    }
+    lv_vendor_disp_unlock();
+}
+
 void a100_ui_reset_failed(void)
 {
     lv_vendor_disp_lock();
@@ -1827,6 +2139,11 @@ void a100_ui_message(uint32_t type, const uint8_t *data, int len)
             ui.dirty = true;
         }
     } else if (type == AI_UI_DISP_A100_OFFLINE && page() != POWER) {
+        guided_wechat_device_state_t net;
+        guided_wechat_state_read(&net);
+        home_network = home_connection(&net);
+        signal_level = wifi_level(&net);
+        chat_tap = false;
         ui.priority = 0;
         lv_obj_add_flag(ui.toast, LV_OBJ_FLAG_HIDDEN);
         ui.offline_at = lv_tick_get();
@@ -1885,6 +2202,7 @@ void a100_ui_message(uint32_t type, const uint8_t *data, int len)
     } else if (type == AI_UI_DISP_POWER_VALUE && data && len == 2) {
         ui.percent = data[0];
         ui.charge = data[1];
+        if (ui.charge == 1 || ui.charge == 2) update_protection(a100_power_snapshot());
         charger_update(ui.charge);
         quick_battery();
     } else if (type == AI_UI_DISP_VOLUME_VALUE && data && len == 1 && data[0] <= 100) {
@@ -1939,6 +2257,8 @@ OPERATE_RET a100_ui_init(void)
     lv_obj_add_event_cb(ui.panel, touch, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(ui.panel, touch, LV_EVENT_PRESSING, NULL);
     lv_obj_add_event_cb(ui.panel, touch, LV_EVENT_RELEASED, NULL);
+    status_init();
+    lv_obj_add_flag(status_bar, LV_OBJ_FLAG_HIDDEN);
     ui.toast = box(lv_screen_active(), 260, 58, 90, SLATE);
     ui.message = label(ui.toast, "", 234, 0, WHITE);
     lv_label_set_long_mode(ui.message, LV_LABEL_LONG_SCROLL_CIRCULAR);
@@ -1947,7 +2267,9 @@ OPERATE_RET a100_ui_init(void)
     album = a100_album_state();
     ui.pages[0] = HOME;
     ui.poll_at = lv_tick_get();
+    refresh_network();
     draw();
+    status_update();
     lv_timer_t *timer = lv_timer_create(tick, 50, NULL);
     lv_vendor_disp_unlock();
     return timer ? OPRT_OK : OPRT_COM_ERROR;

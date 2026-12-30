@@ -220,7 +220,7 @@ void user_event_handler_on(tuya_iot_client_t *client, tuya_event_msg_t *event)
             break; // SDK STATE_RESTART restarts the client only.
         }
         a100_check_auth_kv("before-reboot");
-        a100_media_prepare_restart();
+        a100_media_prepare_restart("sdk-reset");
 #endif
         // Restart the device
         tal_system_reset();
@@ -289,7 +289,7 @@ static void auth_cli_result(bool verified)
     }
     tal_cli_echo("Authorization verified. Restarting...\r\n");
     tal_system_sleep(1500);
-    a100_media_prepare_shutdown();
+    a100_media_prepare_shutdown("authorization");
     tal_system_reset();
 }
 

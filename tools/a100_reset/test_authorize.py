@@ -54,7 +54,7 @@ static void tal_cli_echo(char *msg){
  if(strstr(msg,"Authorization write failure."))response=-1;
 }
 static void tal_system_sleep(int ms){assert(response==1);wait_ms=ms;}
-static void a100_media_prepare_shutdown(void){guard=1;}
+static void a100_media_prepare_shutdown(const char *source){guard=1;}
 static void tal_system_reset(void){assert(response==1&&wait_ms==1500&&guard);reboots++;}
 """
         code += sdk[sdk.index("static void (*cli_result_cb)"):sdk.index("static void cli_authorize_read(", sdk.index("static void (*cli_result_cb)"))]
