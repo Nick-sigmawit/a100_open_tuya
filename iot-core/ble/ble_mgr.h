@@ -91,6 +91,13 @@ bool tuya_ble_is_paired(void);
  */
 int tuya_ble_adv_update(void);
 
+#if defined(A100_BLE_REBIND) || defined(BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855)
+void a100_ble_rebind_begin(bool activated);
+bool a100_ble_rebind_idle(void);
+void a100_ble_rebind_finish(void);
+void a100_ble_netcfg_state(bool open);
+#endif
+
 /**
  * @brief Sends data over the BLE connection.
  *

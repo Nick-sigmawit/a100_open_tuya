@@ -113,6 +113,9 @@ static void __handle_net_cfg(void *data, uint32_t len, void *user_data)
     memcpy(g_bt_netcfg_handle.info.token, token, t_len);
     g_bt_netcfg_handle.info.token[t_len] = '\0';
     g_bt_netcfg_handle.info.t_len = (uint8_t)t_len;
+#ifdef A100_BLE_REBIND
+    a100_ble_netcfg_state(false);
+#endif
     if (s_ble_netcfg_parse_cb != NULL) {
         s_ble_netcfg_parse_cb(true);
     }
@@ -158,6 +161,9 @@ int ble_netcfg_start(ble_netcfg_finish_cb_t cb)
     g_bt_netcfg_handle.finish_cb = cb;
     ble_channel_add(BLE_CHANNLE_NETCFG, __handle_net_cfg, NULL);
 
+#ifdef A100_BLE_REBIND
+    a100_ble_netcfg_state(true);
+#endif
     tuya_ble_adv_update();
 
     return OPRT_OK;
@@ -174,6 +180,9 @@ int ble_netcfg_start(ble_netcfg_finish_cb_t cb)
  */
 int ble_netcfg_stop(void)
 {
+#ifdef A100_BLE_REBIND
+    a100_ble_netcfg_state(false);
+#endif
     PR_DEBUG("bt netcfg stop");
     ble_channel_del(BLE_CHANNLE_NETCFG);
     g_bt_netcfg_handle.finish_cb = NULL;

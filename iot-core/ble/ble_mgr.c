@@ -406,6 +406,143 @@ static int ble_packet_recv(tuya_ble_mgr_t *ble, uint8_t *buf, uint16_t len, ble_
     return OPRT_OK;
 }
 
+#ifdef A100_BLE_REBIND
+/* NimBLE owns the radio state. The SDK flag alone can be stale after a link
+ * or a failed start. All GAP mutations below run on the BLE event work queue. */
+extern int ble_gap_adv_active(void);
+static unsigned incoming_link;
+
+typedef struct {
+    unsigned link;
+    unsigned old;
+    unsigned session;
+    unsigned attempts;
+    bool connected;
+    bool netcfg;
+    bool pending;
+    bool ready;
+    bool disconnect_sent;
+} a100_rebind_t;
+
+static a100_rebind_t rebind;
+
+static bool rebind_has_new_link(void)
+{
+    return rebind.connected &&
+           (rebind.link != rebind.old || rebind.link != __atomic_load_n(&incoming_link, __ATOMIC_ACQUIRE));
+}
+
+static void rebind_worker(void *data);
+
+static void rebind_kick(void)
+{
+    int rc = core_workq_schedule(WORKQ_HIGHTPRI, rebind_worker, NULL);
+    if (rc != OPRT_OK) PR_WARN("A100 BLE queue rc=%d", rc);
+}
+
+void a100_ble_rebind_begin(bool activated)
+{
+    tuya_ble_mgr_t *ble = s_ble_mgr;
+    if (!ble || !ble->adv_mutex) return;
+    core_mutex_lock(ble->adv_mutex);
+    rebind.old = rebind.connected && (activated || rebind.link <= rebind.session) ? rebind.link : 0;
+    rebind.pending = activated || rebind.netcfg;
+    rebind.ready = false;
+    rebind.attempts = 0;
+    rebind.disconnect_sent = false;
+    PR_NOTICE("A100 BLE clear active=%d link=%u old=%u paired=%d adv=%d", activated,
+              rebind.link, rebind.old, ble->is_paired, ble_gap_adv_active());
+    core_mutex_unlock(ble->adv_mutex);
+}
+
+bool a100_ble_rebind_idle(void)
+{
+    tuya_ble_mgr_t *ble = s_ble_mgr;
+    if (!ble || !ble->adv_mutex) return false;
+    core_mutex_lock(ble->adv_mutex);
+    bool idle = rebind.pending && rebind.netcfg && !rebind_has_new_link() &&
+                rebind.link == __atomic_load_n(&incoming_link, __ATOMIC_ACQUIRE);
+    core_mutex_unlock(ble->adv_mutex);
+    return idle;
+}
+
+void a100_ble_rebind_finish(void)
+{
+    tuya_ble_mgr_t *ble = s_ble_mgr;
+    if (!ble || !ble->adv_mutex) return;
+    core_mutex_lock(ble->adv_mutex);
+    rebind.ready = rebind.pending;
+    bool run = rebind.ready && rebind.netcfg;
+    core_mutex_unlock(ble->adv_mutex);
+    if (run) rebind_kick();
+}
+
+void a100_ble_netcfg_state(bool open)
+{
+    tuya_ble_mgr_t *ble = s_ble_mgr;
+    if (!ble || !ble->adv_mutex) return;
+    core_mutex_lock(ble->adv_mutex);
+    rebind.netcfg = open;
+    if (open) {
+        rebind.session = rebind.pending ? rebind.old : rebind.link;
+    } else if (rebind.ready) {
+        // AP or BLE has accepted credentials. Never interrupt this handoff.
+        rebind.pending = rebind.ready = false;
+    }
+    core_mutex_unlock(ble->adv_mutex);
+}
+
+static void rebind_worker(void *data)
+{
+    (void)data;
+    tuya_ble_mgr_t *ble = s_ble_mgr;
+    if (!ble || !ble->adv_mutex) return;
+    core_mutex_lock(ble->adv_mutex);
+    if (!rebind.pending || !rebind.ready || !rebind.netcfg || *ble->is_bound) goto done;
+    if (rebind_has_new_link() || rebind.link != __atomic_load_n(&incoming_link, __ATOMIC_ACQUIRE)) {
+        PR_NOTICE("A100 BLE keep new link=%u", rebind.link);
+        rebind.pending = false;
+        goto done;
+    }
+    if (rebind.attempts >= 3) {
+        PR_ERR("A100 BLE recovery failed link=%u adv=%d", rebind.link, ble_gap_adv_active());
+        rebind.pending = false;
+        goto done;
+    }
+    ++rebind.attempts;
+    if (rebind.connected) {
+        if (!rebind.disconnect_sent) {
+            int rc = core_ble_disconnect(ble->peer_info);
+            rebind.disconnect_sent = rc == OPRT_OK;
+            PR_NOTICE("A100 BLE disconnect old=%u rc=%d", rebind.old, rc);
+        }
+        goto done; // Wait for the matching GAP disconnect, even after success.
+    }
+
+    bool changed = false;
+    int rc = ble_adv_set(ble, &changed);
+    bool active = ble_gap_adv_active();
+    if (rc == OPRT_OK && active && (changed || !ble->is_advertising)) {
+        rc = core_ble_advertising_stop();
+        active = ble_gap_adv_active();
+    }
+    if (rc == OPRT_OK && !active) {
+        CORE_BLE_DATA_T adv = {.p_data = ble->adv_data, .len = ble->adv_len};
+        CORE_BLE_DATA_T rsp = {.p_data = ble->rsp_data, .len = ble->rsp_len};
+        rc = core_ble_advertising_data_set(&adv, &rsp);
+        if (rc == OPRT_OK) {
+            CORE_BLE_ADV_PARAMS_T params = DEFAULT_ADV_PARAMS(BT_ADV_INTERVAL_MIN, BT_ADV_INTERVAL_MAX);
+            rc = core_ble_advertising_start(&params);
+        }
+    }
+    ble->is_advertising = ble_gap_adv_active();
+    PR_NOTICE("A100 BLE adv attempt=%u rc=%d active=%d", rebind.attempts, rc, ble->is_advertising);
+    if (rc == OPRT_OK && ble->is_advertising) rebind.pending = false;
+done:
+    core_mutex_unlock(ble->adv_mutex);
+}
+#endif
+
 static void ble_adv_update(tuya_ble_mgr_t *ble)
 {
     int rt = OPRT_OK;
@@ -416,6 +553,18 @@ static void ble_adv_update(tuya_ble_mgr_t *ble)
     if (NULL != ble->adv_mutex) {
         core_mutex_lock(ble->adv_mutex);
     }
+#ifdef A100_BLE_REBIND
+    if (rebind.pending && !*ble->is_bound) {
+        bool run = rebind.ready && rebind.netcfg;
+        core_mutex_unlock(ble->adv_mutex);
+        if (run) rebind_kick();
+        return;
+    }
+    if (rebind.netcfg && rebind.connected && !ble->is_paired) {
+        core_mutex_unlock(ble->adv_mutex);
+        return;
+    }
+#endif
     ble_adv_set(ble, &changed);
     if (!ble->is_paired && ble->is_advertising && !changed) {
         if (NULL != ble->adv_mutex) {
@@ -493,6 +642,15 @@ static void ble_mointor_timer_cb(TIMER_ID timer_id, void *arg)
         return;
     }
 
+#ifdef A100_BLE_REBIND
+    core_mutex_lock(ble->adv_mutex);
+    bool recover = rebind.ready && rebind.pending && rebind.netcfg;
+    core_mutex_unlock(ble->adv_mutex);
+    if (recover) {
+        rebind_kick();
+        return;
+    }
+#endif
     if (tuya_iot_is_connected()) {
         if (ble->iot_conn_stat) {
             return;
@@ -1099,10 +1257,15 @@ static void core_ble_event_callback(void *data)
                 core_mutex_lock(ble->adv_mutex);
             }
             ble->is_advertising = false;
+            memcpy(&ble->peer_info, &msg->ble_event.connect.peer, sizeof(CORE_BLE_PEER_INFO_T));
+#ifdef A100_BLE_REBIND
+            rebind.connected = true;
+            ++rebind.link;
+            if (rebind.pending && rebind.ready) rebind.pending = false;
+#endif
             if (NULL != ble->adv_mutex) {
                 core_mutex_unlock(ble->adv_mutex);
             }
-            memcpy(&ble->peer_info, &msg->ble_event.connect.peer, sizeof(CORE_BLE_PEER_INFO_T));
             ble->recv_sn = 0;
             ble->send_sn = 1;
             ble->last_active_ms = core_system_get_millisecond();
@@ -1110,6 +1273,9 @@ static void core_ble_event_callback(void *data)
             core_sw_timer_start(ble->pair_timer, BLE_CONN_MONITOR_TIME, CORE_TIMER_ONCE);
             PR_NOTICE("Ble Connected");
         } else {
+#ifdef A100_BLE_REBIND
+            if (rebind.connected) break;
+#endif
             memset(&ble->peer_info, 0, sizeof(CORE_BLE_PEER_INFO_T));
         }
     } break;
@@ -1118,6 +1284,17 @@ static void core_ble_event_callback(void *data)
         if (NULL != ble->adv_mutex) {
             core_mutex_lock(ble->adv_mutex);
         }
+#ifdef A100_BLE_REBIND
+        if (!rebind.connected || msg->ble_event.disconnect.peer.conn_handle != ble->peer_info.conn_handle) {
+            core_mutex_unlock(ble->adv_mutex);
+            break;
+        }
+        rebind.connected = false;
+        if (rebind.pending && rebind.old == rebind.link) {
+            PR_NOTICE("A100 BLE disconnected old=%u reason=%d", rebind.old, msg->ble_event.disconnect.reason);
+            rebind.attempts = 0;
+        }
+#endif
         ble->is_advertising = false;
         if (NULL != ble->adv_mutex) {
             core_mutex_unlock(ble->adv_mutex);
@@ -1139,6 +1316,10 @@ static void core_ble_event_callback(void *data)
         ble_packet_t packet;
         CORE_BLE_DATA_T *report;
 
+#ifdef A100_BLE_REBIND
+        if (!rebind.connected || msg->ble_event.write_report.peer.conn_handle != ble->peer_info.conn_handle)
+            break;
+#endif
         if (msg->ble_event.write_report.peer.char_handle[0] ==
             ble->peer_info.char_handle[CORE_COMMON_WRITE_CHAR_INDEX]) {
             ble->last_active_ms = core_system_get_millisecond();
@@ -1227,13 +1408,24 @@ static void core_ble_event_on_worq(CORE_BLE_EVT_PARAMS_T *msg)
 {
     CORE_BLE_EVT_PARAMS_T *data;
 
+#ifdef A100_BLE_REBIND
+    if (msg->type == CORE_BLE_EVT_PERIPHERAL_CONNECT && msg->ble_event.connect.result == 0)
+        __atomic_add_fetch(&incoming_link, 1, __ATOMIC_RELEASE);
+#endif
     data = ble_event_msg_copy(msg);
     if (NULL == data) {
         PR_ERR("ble event msg copy fail");
         return;
     }
 
+#ifdef A100_BLE_REBIND
+    if (core_workq_schedule(WORKQ_HIGHTPRI, core_ble_event_callback, data) != OPRT_OK) {
+        ble_event_msg_free(data);
+        PR_ERR("A100 BLE event queue failed");
+    }
+#else
     core_workq_schedule(WORKQ_HIGHTPRI, core_ble_event_callback, data);
+#endif
 }
 
 /**
@@ -1278,6 +1470,10 @@ int tuya_ble_init(tuya_ble_cfg_t *cfg)
         core_free(ble);
         return OPRT_MALLOC_FAILED;
     }
+#ifdef A100_BLE_REBIND
+    memset(&rebind, 0, sizeof(rebind));
+    __atomic_store_n(&incoming_link, 0, __ATOMIC_RELEASE);
+#endif
     s_ble_mgr = ble;
     memcpy(&ble->cfg, cfg, sizeof(tuya_ble_cfg_t));
     ble->is_bound = &ble->cfg.client->is_activated;

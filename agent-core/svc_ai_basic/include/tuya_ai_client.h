@@ -67,6 +67,7 @@ VOID tuya_ai_client_deinit(VOID);
  * @return TRUE is ready, FALSE is not ready
  */
 BOOL_T tuya_ai_client_is_ready(VOID);
+OPERATE_RET tuya_ai_client_mqtt_reconnected(VOID);
 
 /**
  * @brief start ai client ping

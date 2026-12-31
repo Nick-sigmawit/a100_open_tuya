@@ -588,13 +588,27 @@ OPERATE_RET tuya_tls_connect(tuya_tls_hander p_tls_handler, char *hostname, int 
     }
 
 #if defined(MBEDTLS_SSL_MAX_FRAGMENT_LENGTH)
-#if (MBEDTLS_SSL_MAX_CONTENT_LEN >= 4096)
-    mbedtls_ssl_conf_max_frag_len(p_conf_ctx, MBEDTLS_SSL_MAX_FRAG_LEN_4096);
-#elif defined(ENABLE_MBEDTLS_SSL_MAX_CONTENT_LEN) && (ENABLE_MBEDTLS_SSL_MAX_CONTENT_LEN>=4096)
-    mbedtls_ssl_conf_max_frag_len(p_conf_ctx, MBEDTLS_SSL_MAX_FRAG_LEN_4096);
-#else
-    mbedtls_ssl_conf_max_frag_len(p_conf_ctx, MBEDTLS_SSL_MAX_FRAG_LEN_1024);
+#if defined(BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855) && BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+    // This mbedTLS version cannot reassemble a split TLS certificate handshake.
+    // Leave MFL unset for COS only. Keep SNI, trust chain and verification intact.
+    const char *suffix = ".myqcloud.com";
+    size_t host_len = strlen(hostname);
+    bool cos_download = host_len > strlen(suffix) && strstr(hostname, ".cos.") &&
+                        !strcmp(hostname + host_len - strlen(suffix), suffix);
+    if (cos_download) {
+        PR_NOTICE("A100 COS TLS rx=%u tx=%u default record size", (unsigned)MBEDTLS_SSL_IN_CONTENT_LEN,
+                  (unsigned)MBEDTLS_SSL_OUT_CONTENT_LEN);
+    } else
 #endif
+    {
+#if (MBEDTLS_SSL_MAX_CONTENT_LEN >= 4096)
+        mbedtls_ssl_conf_max_frag_len(p_conf_ctx, MBEDTLS_SSL_MAX_FRAG_LEN_4096);
+#elif defined(ENABLE_MBEDTLS_SSL_MAX_CONTENT_LEN) && (ENABLE_MBEDTLS_SSL_MAX_CONTENT_LEN>=4096)
+        mbedtls_ssl_conf_max_frag_len(p_conf_ctx, MBEDTLS_SSL_MAX_FRAG_LEN_4096);
+#else
+        mbedtls_ssl_conf_max_frag_len(p_conf_ctx, MBEDTLS_SSL_MAX_FRAG_LEN_1024);
+#endif
+    }
 #endif
     if (s_pre_conn_cb) {
         PR_DEBUG("s_pre_conn_cb  %08x", s_pre_conn_cb);
@@ -658,6 +672,10 @@ OPERATE_RET tuya_tls_connect(tuya_tls_hander p_tls_handler, char *hostname, int 
         if ((op_ret != MBEDTLS_ERR_SSL_WANT_READ && op_ret != MBEDTLS_ERR_SSL_WANT_WRITE &&
              op_ret != (MBEDTLS_ERR_SSL_CRYPTO_IN_PROGRESS)) ||
             (core_time_get_posix() >= (cur_time + TLS_HANDSHAKE_TIMEOUT))) {
+#if defined(BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855) && BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855
+            PR_ERR("TLS handshake state=%d record=%u message=%u", p_ssl_ctx->MBEDTLS_PRIVATE(state),
+                   (unsigned)p_ssl_ctx->MBEDTLS_PRIVATE(in_msglen), (unsigned)p_ssl_ctx->MBEDTLS_PRIVATE(in_hslen));
+#endif
             PR_ERR("mbedtls_ssl_handshake returned 0x%x", -op_ret);
             break;
         }
@@ -678,6 +696,12 @@ OPERATE_RET tuya_tls_connect(tuya_tls_hander p_tls_handler, char *hostname, int 
         goto tuya_tls_connect_EXIT;
     }
 
+#if defined(BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855) && BOARD_CHOICE_TUYA_T5AI_BOARD_JD9855 && defined(MBEDTLS_SSL_MAX_FRAGMENT_LENGTH)
+    if (cos_download) {
+        PR_NOTICE("A100 COS negotiated rx=%d tx=%d", mbedtls_ssl_get_max_in_record_payload(p_ssl_ctx),
+                  mbedtls_ssl_get_max_out_record_payload(p_ssl_ctx));
+    }
+#endif
     PR_DEBUG("handshake finish for %s. set send/recv to user set", (hostname ? hostname : ""));
     if (tls_context->config.f_send && tls_context->config.f_recv) {
         mbedtls_ssl_set_bio(p_ssl_ctx, tls_context->config.user_data, tls_context->config.f_send,

@@ -55,6 +55,7 @@
 #include "tuya_ai_biz.h"
 #include "core_semaphore.h"
 #include "tuya_ai_mqtt.h"
+#include "mqc_app.h"
 #include "tuya_ai_private.h"
 #include "tuya_cert_manager.h"
 #include "core_event_info.h"
@@ -198,6 +199,16 @@ STATIC OPERATE_RET __ai_conn_close(VOID)
     return rt;
 }
 
+static unsigned mqtt_restored;
+
+OPERATE_RET tuya_ai_client_mqtt_reconnected(VOID)
+{
+    OPERATE_RET rc = mqc_app_restore_callbacks();
+    if (rc == OPRT_OK && !tuya_ai_client_is_ready())
+        __atomic_store_n(&mqtt_restored, 1, __ATOMIC_RELEASE);
+    return rc;
+}
+
 STATIC VOID __ai_client_handle_err(OPERATE_RET rt)
 {
     if (ai_basic_client->state == AI_STATE_SETUP) {
@@ -205,7 +216,14 @@ STATIC VOID __ai_client_handle_err(OPERATE_RET rt)
         UINT_T size = AI_RECONN_TIME_NUM - 1;
         sleep_random = __ai_get_random_value(ai_basic_client->reconn[ai_basic_client->reconn_cnt].min, ai_basic_client->reconn[ai_basic_client->reconn_cnt].max);
         PR_NOTICE("connect to cloud failed, sleep %d s", sleep_random);
-        core_system_sleep(sleep_random * 1000);
+        // Interrupt the old setup backoff only when MQTT has been restored.
+        for (UINT_T n = 0; n < sleep_random * 4; ++n) {
+            if (__atomic_exchange_n(&mqtt_restored, 0, __ATOMIC_ACQ_REL)) {
+                ai_basic_client->reconn_cnt = 0;
+                return;
+            }
+            core_system_sleep(250);
+        }
         if (ai_basic_client->reconn_cnt >= size) {
             ai_basic_client->reconn_cnt = size;
         } else {
@@ -414,6 +432,8 @@ STATIC OPERATE_RET __ai_setup()
         }
         return rt;
     }
+    ai_basic_client->reconn_cnt = 0;
+    __atomic_store_n(&mqtt_restored, 0, __ATOMIC_RELEASE);
     __ai_start_expire_tid();
     core_workq_stop_delayed(ai_basic_client->alive_work);
     __ai_client_set_state(AI_STATE_CONNECT);

@@ -47,6 +47,7 @@ typedef OPERATE_RET (*mqc_protocol_handler_cb)(IN ty_cJSON *root_json);
  * @return OPRT_OK on success. Others on error, please refer to tuya_error_code.h
  */
 OPERATE_RET mqc_app_register_cb(uint32_t mq_pro, mqc_protocol_handler_cb handler);
+OPERATE_RET mqc_app_restore_callbacks(void);
 
 /**
  * @brief Unregister handler for specific protocol

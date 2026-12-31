@@ -93,6 +93,24 @@ OPERATE_RET mqc_app_register_cb(uint32_t mq_pro, mqc_protocol_handler_cb handler
     return OPRT_OK;
 }
 
+// Called from the MQTT connected event. An in-place reset destroys the
+// MQTT protocol list, but the agent and its fixed callback table survive.
+OPERATE_RET mqc_app_restore_callbacks(void)
+{
+    tuya_iot_client_t *client = tuya_iot_client_get();
+    if (!client) return OPRT_COM_ERROR;
+    for (uint16_t i = 0; i < g_mqc_protocol_count; ++i) {
+        mqc_protocol_entry_t *entry = &g_mqc_protocol_table[i];
+        tuya_protocol_handle_t *node = client->mqctx.protocol_list;
+        while (node && (node->id != entry->protocol || node->cb != __mqc_app_handler)) node = node->next;
+        if (node) continue;
+        OPERATE_RET rc = tuya_mqtt_protocol_register(&client->mqctx, entry->protocol, __mqc_app_handler, entry);
+        if (rc != OPRT_OK) return rc;
+        PR_NOTICE("A100 restored MQTT protocol=%u", (unsigned)entry->protocol);
+    }
+    return OPRT_OK;
+}
+
 OPERATE_RET mqc_app_unregister_cb(uint32_t mq_pro, mqc_protocol_handler_cb handler)
 {
     PR_DEBUG("unregister mq protocol:%u", mq_pro);

@@ -56,6 +56,22 @@ typedef struct {
     size_t bytes_read;              // Bytes read from response body
 } http_session_ctx_t;
 
+// coreHTTP reports both directions as HTTPNetworkError. Avoid logging URLs,
+// authorization headers or payloads when recording the underlying error.
+static int32_t session_send(NetworkContext_t *net, const void *data, size_t length)
+{
+    int32_t result = NetworkTransportSend(net, data, length);
+    if (result <= 0) PR_ERR("HTTP send len=%u ret=%d", (unsigned)length, (int)result);
+    return result;
+}
+
+static int32_t session_recv(NetworkContext_t *net, void *data, size_t length)
+{
+    int32_t result = NetworkTransportRecv(net, data, length);
+    if (result <= 0) PR_ERR("HTTP recv len=%u ret=%d", (unsigned)length, (int)result);
+    return result;
+}
+
 // Helper function to parse URL
 static OPERATE_RET http_parse_url(const char *url, char **host, char **path, uint16_t *port, bool *use_tls)
 {
@@ -292,8 +308,8 @@ static OPERATE_RET http_connect_session_internal(http_session_ctx_t *ctx)
 
     // Setup transport interface
     ctx->transport.pNetworkContext = (NetworkContext_t *)&ctx->network;
-    ctx->transport.recv = (TransportRecv_t)NetworkTransportRecv;
-    ctx->transport.send = (TransportSend_t)NetworkTransportSend;
+    ctx->transport.recv = session_recv;
+    ctx->transport.send = session_send;
 
     if (ctx->use_tls) {
         PR_DEBUG("tls connected!");
